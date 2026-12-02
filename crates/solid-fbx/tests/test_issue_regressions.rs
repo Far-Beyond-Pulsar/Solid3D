@@ -13,7 +13,7 @@
 mod common;
 use common::*;
 
-use glam::{Vec3, Vec4};
+use glam::{Vec2, Vec3, Vec4};
 use solid_fbx::{FbxLoader, FbxSaver};
 use solid_rs::prelude::*;
 use std::io::Cursor;
@@ -583,4 +583,179 @@ fn ascii_round_trip_preserves_material_grouping() {
 fn binary_round_trip_preserves_material_grouping() {
     let loaded = multi_material_round_trip(|s, b| FbxSaver.save_binary(s, b).unwrap());
     assert_materials_grouped(&loaded);
+}
+
+// ── Material transparency follows the FBX SDK, not TransparencyFactor alone ──
+//
+// 3ds Max and Maya write `TransparencyFactor` as 1.0 on opaque materials
+// (with `Opacity` 1 and no `TransparentColor`, e.g. every material of the
+// Amazon Lumberyard Bistro); reading the factor alone made them invisible.
+
+/// The alpha and alpha mode of the material a one-triangle mesh uses, given
+/// the material's transparency properties (`Properties70` lines).
+fn material_alpha(props: &str) -> (f32, AlphaMode) {
+    let src = format!(
+        r#"{header}
+Objects:  {{
+    Geometry: 100, "Geom", "Mesh"  {{
+        Vertices: *9 {{
+            a: 0,0,0,1,0,0,0,1,0
+        }}
+        PolygonVertexIndex: *3 {{
+            a: 0,1,-3
+        }}
+    }}
+    Model: 200, "Model::Geom", "Mesh"  {{
+        Version: 232
+    }}
+    Material: 300, "Material::Surface", ""  {{
+        Properties70:  {{
+            P: "DiffuseColor", "Color", "", "A",0.5,0.5,0.5
+{props}
+        }}
+    }}
+}}
+Connections:  {{
+    C: "OO",100,200
+    C: "OO",300,200
+}}
+"#,
+        header = header()
+    );
+    let scene = load_ascii(&src);
+    let material = scene.materials.first().expect("the material is imported");
+    (material.base_color_factor.w, material.alpha_mode)
+}
+
+#[test]
+fn transparency_factor_alone_is_opaque() {
+    let (alpha, mode) = material_alpha(
+        r#"            P: "TransparencyFactor", "Number", "", "A",1
+            P: "Opacity", "Number", "", "A",1"#,
+    );
+    assert_eq!(alpha, 1.0);
+    assert_eq!(mode, AlphaMode::Opaque);
+    let (alpha, mode) = material_alpha(r#"            P: "TransparencyFactor", "Number", "", "A",1"#);
+    assert_eq!(alpha, 1.0, "a factor without a transparent colour is opaque");
+    assert_eq!(mode, AlphaMode::Opaque);
+}
+
+#[test]
+fn opacity_property_is_the_alpha() {
+    let (alpha, mode) = material_alpha(
+        r#"            P: "TransparencyFactor", "Number", "", "A",1
+            P: "TransparentColor", "Color", "", "A",1,1,1
+            P: "Opacity", "Number", "", "A",0.25"#,
+    );
+    assert!((alpha - 0.25).abs() < 1e-6, "Opacity wins over the colour: {alpha}");
+    assert_eq!(mode, AlphaMode::Blend);
+}
+
+#[test]
+fn transparent_colour_times_factor_without_opacity() {
+    let (alpha, mode) = material_alpha(
+        r#"            P: "TransparentColor", "Color", "", "A",0.5,0.5,0.5
+            P: "TransparencyFactor", "Number", "", "A",0.8"#,
+    );
+    assert!((alpha - 0.6).abs() < 1e-6, "1 - 0.8 * 0.5 = 0.6, got {alpha}");
+    assert_eq!(mode, AlphaMode::Blend);
+    let (alpha, _) = material_alpha(r#"            P: "TransparentColor", "Color", "", "A",0,0,0"#);
+    assert_eq!(alpha, 1.0, "a black transparent colour is opaque");
+}
+
+// ── Specular and emissive texture connections are kept ──────────────────────
+
+#[test]
+fn specular_and_emissive_textures_reach_the_material() {
+    let src = format!(
+        r#"{header}
+Objects:  {{
+    Material: 300, "Material::Surface", ""  {{
+    }}
+    Texture: 400, "Texture::spec", ""  {{
+        FileName: "spec.dds"
+    }}
+    Texture: 401, "Texture::glow", ""  {{
+        FileName: "glow.dds"
+    }}
+}}
+Connections:  {{
+    C: "OP",400,300, "SpecularColor"
+    C: "OP",401,300, "EmissiveColor"
+}}
+"#,
+        header = header()
+    );
+    let scene = load_ascii(&src);
+    let material = &scene.materials[0];
+    let file = |slot: &Option<TextureRef>| {
+        let texture = &scene.textures[slot.as_ref().expect("connected").texture_index];
+        texture.name.trim_start_matches("Texture::").to_owned()
+    };
+    assert_eq!(file(&material.specular_color_texture), "spec");
+    assert_eq!(file(&material.emissive_texture), "glow");
+}
+
+// ── Texture placement is read ──────────────────────────────────────────────
+
+/// A material whose diffuse texture has the given FBX translation and scaling.
+fn placed_texture(translation: [f32; 2], scaling: [f32; 2]) -> Option<(Vec2, Vec2)> {
+    let src = format!(
+        r#"{header}
+Objects:  {{
+    Material: 300, "Material::Surface", ""  {{
+    }}
+    Texture: 400, "Texture::placed", ""  {{
+        FileName: "placed.dds"
+        Properties70:  {{
+            P: "Translation", "Vector", "", "A",{tx},{ty},0
+            P: "Scaling", "Vector", "", "A",{sx},{sy},1
+        }}
+    }}
+}}
+Connections:  {{
+    C: "OP",400,300, "DiffuseColor"
+}}
+"#,
+        header = header(),
+        tx = translation[0],
+        ty = translation[1],
+        sx = scaling[0],
+        sy = scaling[1],
+    );
+    let scene = load_ascii(&src);
+    let slot = scene.materials[0]
+        .base_color_texture
+        .clone()
+        .expect("connected");
+    slot.transform.map(|t| (t.offset, t.scale))
+}
+
+#[test]
+fn texture_placement_samples_where_fbx_does() {
+    for (translation, scaling) in [
+        ([0.0, -0.2], [0.2, 0.2]),
+        ([-0.026, -0.034], [0.2, 0.2]),
+        ([0.0, -0.39], [0.5, 0.39]),
+        ([-0.25, -1.0], [1.0, 1.0]),
+    ] {
+        let (offset, scale) = placed_texture(translation, scaling).expect("placed");
+        for [u, v] in [[0.0, 0.0], [0.3, 0.8], [1.0, 1.0]] {
+            // FBX's sample point, V up, turned into the scene's V down.
+            let fbx = Vec2::new(u, v) * Vec2::from(scaling) + Vec2::from(translation);
+            let expected = Vec2::new(fbx.x, 1.0 - fbx.y);
+            let sampled = offset + scale * Vec2::new(u, 1.0 - v);
+            let apart = sampled - expected;
+            assert!(
+                (apart - apart.round()).abs().max_element() < 1e-5,
+                "{translation:?} {scaling:?} at {u},{v}: {sampled} for {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_tile_shift_is_no_placement() {
+    assert_eq!(placed_texture([0.0, -1.0], [1.0, 1.0]), None);
+    assert_eq!(placed_texture([0.0, 0.0], [1.0, 1.0]), None);
 }

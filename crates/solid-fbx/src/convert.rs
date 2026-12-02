@@ -25,7 +25,7 @@ use solid_rs::scene::light::{AreaLight, DirectionalLight, LightBase, PointLight,
 use solid_rs::scene::Scene;
 use solid_rs::scene::{
     AlphaMode, Animation, AnimationChannel, AnimationTarget, Camera, Image, ImageSource,
-    Interpolation, Light, Material, Mesh, NodeId, Skin, Texture, TextureRef,
+    Interpolation, Light, Material, Mesh, NodeId, Skin, Texture, TextureRef, TextureTransform,
 };
 use solid_rs::Result;
 
@@ -67,6 +67,8 @@ struct RawTex {
     fbx_id: i64,
     image_uri: String,
     name: String,
+    /// How the texture is placed on the UVs; `None`: as they are.
+    transform: Option<TextureTransform>,
 }
 
 /// Extracted model (node) — parenting resolved in pass 2.
@@ -264,6 +266,8 @@ impl<'d> Converter<'d> {
         // Apply OP connections (texture → material property)
         let mut mat_diffuse_tex: HashMap<usize, usize> = HashMap::new();
         let mut mat_normal_tex: HashMap<usize, usize> = HashMap::new();
+        let mut mat_specular_tex: HashMap<usize, usize> = HashMap::new();
+        let mut mat_emissive_tex: HashMap<usize, usize> = HashMap::new();
         for (src_id, dst_id, prop) in &self.op_conns {
             if let (Some(&ti), Some(&mi)) = (self.tex_fbx.get(src_id), self.mat_fbx.get(dst_id)) {
                 match prop.as_str() {
@@ -272,6 +276,12 @@ impl<'d> Converter<'d> {
                     }
                     "NormalMap" | "Bump" => {
                         mat_normal_tex.insert(mi, ti);
+                    }
+                    "SpecularColor" | "Specular" => {
+                        mat_specular_tex.insert(mi, ti);
+                    }
+                    "EmissiveColor" | "Emissive" => {
+                        mat_emissive_tex.insert(mi, ti);
                     }
                     _ => {}
                 }
@@ -283,10 +293,16 @@ impl<'d> Converter<'d> {
         for (i, raw) in self.mats.iter().enumerate() {
             let mut mat = raw.material.clone();
             if let Some(&ti) = mat_diffuse_tex.get(&i) {
-                mat.base_color_texture = Some(TextureRef::new(tex_scene_idxs[ti]));
+                mat.base_color_texture = Some(self.texture_ref(tex_scene_idxs[ti], ti));
             }
             if let Some(&ti) = mat_normal_tex.get(&i) {
-                mat.normal_texture = Some(TextureRef::new(tex_scene_idxs[ti]));
+                mat.normal_texture = Some(self.texture_ref(tex_scene_idxs[ti], ti));
+            }
+            if let Some(&ti) = mat_specular_tex.get(&i) {
+                mat.specular_color_texture = Some(self.texture_ref(tex_scene_idxs[ti], ti));
+            }
+            if let Some(&ti) = mat_emissive_tex.get(&i) {
+                mat.emissive_texture = Some(self.texture_ref(tex_scene_idxs[ti], ti));
             }
             mat_scene_idxs.push(b.push_material(mat));
         }
@@ -891,6 +907,11 @@ impl<'d> Converter<'d> {
         // Track emissive separately so factor × color order doesn't matter
         let mut emissive_color = Vec3::ZERO;
         let mut emissive_scale = 1.0_f32;
+        // Transparency is resolved after all properties are read (see
+        // `fbx_opacity`): the factor alone means nothing.
+        let mut opacity: Option<f32> = None;
+        let mut transparent_color: Option<Vec3> = None;
+        let mut transparency_factor: Option<f32> = None;
 
         if let Some(props) = node.child("Properties70") {
             for p in props.children_named("P") {
@@ -926,28 +947,23 @@ impl<'d> Converter<'d> {
                         // ordinary dielectrics look chrome-like, so we intentionally
                         // ignore them here until SolidRS grows a separate specular workflow.
                     }
-                    "TransparencyFactor" => {
-                        // 0.0 = fully opaque, 1.0 = fully transparent
-                        let alpha = (1.0 - prop_f32(p, 4)).clamp(0.0, 1.0);
-                        if alpha < 1.0 {
-                            mat.alpha_mode = AlphaMode::Blend;
-                            mat.base_color_factor.w = alpha;
-                        }
+                    "TransparencyFactor" => transparency_factor = Some(prop_f32(p, 4)),
+                    "TransparentColor" => {
+                        transparent_color =
+                            Some(Vec3::new(prop_f32(p, 4), prop_f32(p, 5), prop_f32(p, 6)))
                     }
-                    "Opacity" => {
-                        // 1.0 = fully opaque
-                        let alpha = prop_f32(p, 4).clamp(0.0, 1.0);
-                        if alpha < 1.0 {
-                            mat.alpha_mode = AlphaMode::Blend;
-                            mat.base_color_factor.w = alpha;
-                        }
-                    }
+                    "Opacity" => opacity = Some(prop_f32(p, 4)),
                     _ => {}
                 }
             }
         }
 
         mat.emissive_factor = emissive_color * emissive_scale;
+        let alpha = fbx_opacity(opacity, transparent_color, transparency_factor);
+        if alpha < 1.0 {
+            mat.alpha_mode = AlphaMode::Blend;
+            mat.base_color_factor.w = alpha;
+        }
 
         let idx = self.mats.len();
         self.mat_fbx.insert(id, idx);
@@ -955,6 +971,14 @@ impl<'d> Converter<'d> {
             fbx_id: id,
             material: mat,
         });
+    }
+
+    /// A material slot's reference to texture `ti` (scene texture `index`),
+    /// with the texture's placement.
+    fn texture_ref(&self, index: usize, ti: usize) -> TextureRef {
+        let mut reference = TextureRef::new(index);
+        reference.transform = self.texs[ti].transform.clone();
+        reference
     }
 
     fn extract_texture(&mut self, node: &FbxNode) {
@@ -967,12 +991,37 @@ impl<'d> Converter<'d> {
             .unwrap_or("")
             .to_owned();
 
+        let mut translation = Vec2::ZERO;
+        let mut scaling = Vec2::ONE;
+        let mut repeats = true;
+        if let Some(props) = node.child("Properties70") {
+            for p in props.children_named("P") {
+                match p.properties.first().and_then(FbxProperty::as_str) {
+                    Some("Translation") => {
+                        translation = Vec2::new(prop_f32(p, 4), prop_f32(p, 5));
+                    }
+                    Some("Scaling") => {
+                        scaling = Vec2::new(
+                            prop_f32_default(p, 4, 1.0),
+                            prop_f32_default(p, 5, 1.0),
+                        );
+                    }
+                    // 0 repeats, 1 clamps.
+                    Some("WrapModeU" | "WrapModeV") => {
+                        repeats &= prop_f32(p, 4) == 0.0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let idx = self.texs.len();
         self.tex_fbx.insert(id, idx);
         self.texs.push(RawTex {
             fbx_id: id,
             image_uri: uri,
             name,
+            transform: fbx_texture_transform(translation, scaling, repeats),
         });
     }
 
@@ -1506,6 +1555,56 @@ fn prop_f32(node: &FbxNode, idx: usize) -> f32 {
         .get(idx)
         .and_then(FbxProperty::as_f64)
         .unwrap_or(0.0) as f32
+}
+
+/// A texture's FBX placement as a [`TextureTransform`] of the scene's UVs.
+///
+/// FBX samples at `uv * scaling + translation`, with V up the image. The
+/// scene's V runs down it (`1 - v`), for the UVs and for the image alike, so
+/// the V offset is `1 - scaling - translation`. A whole-tile shift of a
+/// repeating texture changes nothing and is left out. A texture's rotation
+/// is not read.
+fn fbx_texture_transform(
+    translation: Vec2,
+    scaling: Vec2,
+    repeats: bool,
+) -> Option<TextureTransform> {
+    let offset = Vec2::new(translation.x, 1.0 - scaling.y - translation.y);
+    let whole = |value: f32| (value - value.round()).abs() < 1e-5;
+    let unmoved = if repeats {
+        whole(offset.x) && whole(offset.y)
+    } else {
+        offset.abs_diff_eq(Vec2::ZERO, 1e-5)
+    };
+    if unmoved && scaling.abs_diff_eq(Vec2::ONE, 1e-5) {
+        return None;
+    }
+    Some(TextureTransform {
+        offset,
+        rotation: 0.0,
+        scale: scaling,
+    })
+}
+
+/// A material's opacity from its FBX transparency properties, as the FBX SDK
+/// (2017) resolves them and Assimp documents: the legacy `Opacity` property
+/// when present; else, when `TransparentColor` is present,
+/// `1 - TransparencyFactor * mean(TransparentColor)` (factor default 1);
+/// else opaque. `TransparencyFactor` alone sets nothing: Maya and 3ds Max
+/// write it as 1.0 on opaque materials (with a black or absent colour).
+fn fbx_opacity(
+    opacity: Option<f32>,
+    transparent_color: Option<Vec3>,
+    transparency_factor: Option<f32>,
+) -> f32 {
+    let alpha = match (opacity, transparent_color) {
+        (Some(opacity), _) => opacity,
+        (None, Some(color)) => {
+            1.0 - transparency_factor.unwrap_or(1.0) * (color.x + color.y + color.z) / 3.0
+        }
+        (None, None) => 1.0,
+    };
+    alpha.clamp(0.0, 1.0)
 }
 
 fn prop_f32_default(node: &FbxNode, idx: usize, default: f32) -> f32 {
