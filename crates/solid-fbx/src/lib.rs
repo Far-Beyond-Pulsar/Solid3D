@@ -46,6 +46,7 @@ pub(crate) mod binary;
 pub(crate) mod convert;
 pub mod document;
 pub mod loader;
+pub(crate) mod node_transform;
 pub mod saver;
 
 pub use loader::FbxLoader;

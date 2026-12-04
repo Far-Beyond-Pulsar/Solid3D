@@ -5,13 +5,14 @@
 
 use std::io::Write;
 
-use glam::{EulerRot, Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use solid_rs::prelude::*;
 use solid_rs::scene::camera::Projection;
-use solid_rs::scene::{AlphaMode, Animation, AnimationTarget, Camera, Light, Scene};
+use solid_rs::scene::{AlphaMode, Animation, AnimationTarget, Camera, Hidden, Light, Scene};
 use solid_rs::{Result, SolidError};
 
+use crate::node_transform::euler_degrees;
 use crate::FBX_FORMAT;
 
 struct SkinEntry {
@@ -411,10 +412,10 @@ impl<'w> FbxWriter<'w> {
                             let qz = chan.values.get(i * 4 + 2).copied().unwrap_or(0.0);
                             let qw = chan.values.get(i * 4 + 3).copied().unwrap_or(1.0);
                             let q = Quat::from_xyzw(qx, qy, qz, qw);
-                            let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
-                            x.push(rx.to_degrees() as f64);
-                            y.push(ry.to_degrees() as f64);
-                            z.push(rz.to_degrees() as f64);
+                            let (rx, ry, rz) = euler_degrees(q).into();
+                            x.push(f64::from(rx));
+                            y.push(f64::from(ry));
+                            z.push(f64::from(rz));
                         }
                         (x, y, z)
                     }
@@ -770,7 +771,7 @@ impl<'w> FbxWriter<'w> {
         self.line("Version: 232")?;
 
         let t = &node.transform;
-        let (rx, ry, rz) = t.rotation.to_euler(EulerRot::XYZ);
+        let (rx, ry, rz) = euler_degrees(t.rotation).into();
 
         self.line("Properties70:  {")?;
         self.indent += 1;
@@ -780,14 +781,15 @@ impl<'w> FbxWriter<'w> {
         ))?;
         self.line(&format!(
             "P: \"LclRotation\", \"LclRotation\", \"\", \"A\",{},{},{}",
-            rx.to_degrees(),
-            ry.to_degrees(),
-            rz.to_degrees()
+            rx, ry, rz
         ))?;
         self.line(&format!(
             "P: \"LclScaling\", \"LclScaling\", \"\", \"A\",{},{},{}",
             t.scale.x, t.scale.y, t.scale.z
         ))?;
+        if node.extensions.get::<Hidden>().is_some() {
+            self.line("P: \"Visibility\", \"Visibility\", \"\", \"A\",0")?;
+        }
         self.indent -= 1;
         self.line("}")?;
 
@@ -1264,7 +1266,7 @@ fn bin_build_geometry(id: i64, mesh: &solid_rs::scene::Mesh) -> BinNode {
 fn bin_build_model(id: i64, node: &solid_rs::scene::Node) -> BinNode {
     let obj_name = format!("{}\x00\x01Model", node.name);
     let t = &node.transform;
-    let (rx, ry, rz) = t.rotation.to_euler(EulerRot::XYZ);
+    let (rx, ry, rz) = euler_degrees(t.rotation).into();
     let node_type = if node.mesh.is_some() {
         "Mesh"
     } else if node.camera.is_some() {
@@ -1275,7 +1277,7 @@ fn bin_build_model(id: i64, node: &solid_rs::scene::Node) -> BinNode {
         "Null"
     };
 
-    BinNode {
+    let mut model = BinNode {
         name: "Model".to_string(),
         props: vec![
             BinProp::Int64(id),
@@ -1305,9 +1307,9 @@ fn bin_build_model(id: i64, node: &solid_rs::scene::Node) -> BinNode {
                         BinProp::Str("Lcl Rotation".to_string()),
                         BinProp::Str(String::new()),
                         BinProp::Str("A".to_string()),
-                        BinProp::Float64(rx.to_degrees() as f64),
-                        BinProp::Float64(ry.to_degrees() as f64),
-                        BinProp::Float64(rz.to_degrees() as f64),
+                        BinProp::Float64(f64::from(rx)),
+                        BinProp::Float64(f64::from(ry)),
+                        BinProp::Float64(f64::from(rz)),
                     ],
                 ),
                 BinNode::leaf(
@@ -1324,7 +1326,20 @@ fn bin_build_model(id: i64, node: &solid_rs::scene::Node) -> BinNode {
                 ),
             ],
         }],
+    };
+    if node.extensions.get::<Hidden>().is_some() {
+        model.children[0].children.push(BinNode::leaf(
+            "P",
+            vec![
+                BinProp::Str("Visibility".to_string()),
+                BinProp::Str("Visibility".to_string()),
+                BinProp::Str(String::new()),
+                BinProp::Str("A".to_string()),
+                BinProp::Float64(0.0),
+            ],
+        ));
     }
+    model
 }
 
 fn bin_build_material(id: i64, mat: &solid_rs::scene::Material) -> BinNode {
@@ -1645,8 +1660,8 @@ fn bin_build_skin(entry: &BinSkin, scene: &Scene) -> Vec<BinNode> {
                 BinNode::leaf(
                     "Transform",
                     vec![BinProp::F64Arr(vec![
-                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
-                        0.0, 1.0,
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
                     ])],
                 ),
                 BinNode::leaf("TransformLink", vec![BinProp::F64Arr(tl_cols)]),
@@ -1723,7 +1738,9 @@ fn bin_build_animation(entry: &BinAnim, scene: &Scene) -> Vec<BinNode> {
             name: "AnimationCurveNode".to_string(),
             props: vec![
                 BinProp::Int64(ce.curve_node_id),
-                BinProp::Str(format!("AnimCurveNode::{prop_name}\x00\x01AnimationCurveNode")),
+                BinProp::Str(format!(
+                    "AnimCurveNode::{prop_name}\x00\x01AnimationCurveNode"
+                )),
                 BinProp::Str(String::new()),
             ],
             children: vec![BinNode {
@@ -1793,10 +1810,10 @@ fn bin_build_animation(entry: &BinAnim, scene: &Scene) -> Vec<BinNode> {
                     let qz = chan.values.get(i * 4 + 2).copied().unwrap_or(0.0);
                     let qw = chan.values.get(i * 4 + 3).copied().unwrap_or(1.0);
                     let q = Quat::from_xyzw(qx, qy, qz, qw);
-                    let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
-                    x.push(rx.to_degrees() as f64);
-                    y.push(ry.to_degrees() as f64);
-                    z.push(rz.to_degrees() as f64);
+                    let (rx, ry, rz) = euler_degrees(q).into();
+                    x.push(f64::from(rx));
+                    y.push(f64::from(ry));
+                    z.push(f64::from(rz));
                 }
                 (x, y, z)
             }
@@ -1809,7 +1826,11 @@ fn bin_build_animation(entry: &BinAnim, scene: &Scene) -> Vec<BinNode> {
             .map(|&t| (t as f64 * FBX_TIME_UNIT) as i64)
             .collect();
 
-        for (axis_id, axis_vals) in [(ce.cx_id, &x_vals), (ce.cy_id, &y_vals), (ce.cz_id, &z_vals)] {
+        for (axis_id, axis_vals) in [
+            (ce.cx_id, &x_vals),
+            (ce.cy_id, &y_vals),
+            (ce.cz_id, &z_vals),
+        ] {
             nodes.push(BinNode {
                 name: "AnimationCurve".to_string(),
                 props: vec![
@@ -1931,14 +1952,8 @@ fn bin_build_scene(scene: &Scene) -> Vec<BinNode> {
         bin_object_type("NodeAttribute", scene.cameras.len() + scene.lights.len()),
         bin_object_type("Deformer", skin_obj_count),
     ];
-    object_types.push(bin_object_type(
-        "AnimationStack",
-        anim_entries.len(),
-    ));
-    object_types.push(bin_object_type(
-        "AnimationLayer",
-        anim_entries.len(),
-    ));
+    object_types.push(bin_object_type("AnimationStack", anim_entries.len()));
+    object_types.push(bin_object_type("AnimationLayer", anim_entries.len()));
     object_types.push(bin_object_type(
         "AnimationCurveNode",
         anim_entries.iter().map(|e| e.channels.len()).sum(),
