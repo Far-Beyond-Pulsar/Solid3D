@@ -57,6 +57,11 @@ pub struct Node {
     pub extensions: Extensions,
 }
 
+/// A [`Node`] extension: the source marks the node hidden, so it and its
+/// descendants are not part of what the scene shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hidden;
+
 impl Node {
     /// Creates a new node with the given ID and name, identity transform,
     /// no children, and no attached scene objects.

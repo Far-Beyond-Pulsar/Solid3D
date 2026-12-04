@@ -13,16 +13,15 @@
 
 use std::collections::HashMap;
 
-use glam::{EulerRot, Mat4, Quat, Vec2, Vec3, Vec4};
+use crate::node_transform::NodeFrame;
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use solid_rs::builder::SceneBuilder;
 use solid_rs::extensions::Extensions;
-use solid_rs::geometry::{
-    Primitive, SkinWeights, Vertex, MAX_COLOR_CHANNELS, MAX_UV_CHANNELS,
-};
+use solid_rs::geometry::{Primitive, SkinWeights, Vertex, MAX_COLOR_CHANNELS, MAX_UV_CHANNELS};
 use solid_rs::scene::camera::{OrthographicCamera, PerspectiveCamera, Projection};
 use solid_rs::scene::light::{AreaLight, DirectionalLight, LightBase, PointLight, SpotLight};
-use solid_rs::scene::Scene;
+use solid_rs::scene::{Hidden, Scene};
 use solid_rs::scene::{
     AlphaMode, Animation, AnimationChannel, AnimationTarget, Camera, Image, ImageSource,
     Interpolation, Light, Material, Mesh, NodeId, Skin, Texture, TextureRef, TextureTransform,
@@ -78,6 +77,9 @@ struct RawModel {
     translation: Vec3,
     rotation: Quat,
     scale: Vec3,
+    frame: NodeFrame,
+    /// `Visibility` below one half.
+    hidden: bool,
 }
 
 /// Extracted camera attribute.
@@ -692,6 +694,10 @@ impl<'d> Converter<'d> {
                     Some(&nid) => nid,
                     None => continue,
                 };
+                let Some(model) = self.model_fbx.get(&model_fbx_id).map(|&i| &self.models[i])
+                else {
+                    continue;
+                };
 
                 let cx_id = node_axis_to_curve.get(&(curve_node_id, "d|X".to_string()));
                 let cy_id = node_axis_to_curve.get(&(curve_node_id, "d|Y".to_string()));
@@ -708,12 +714,23 @@ impl<'d> Converter<'d> {
                 let (times, values) = merge_xyz_times(tx, vx, ty, vy, tz, vz);
 
                 let channel = match prop_name.as_str() {
-                    "Lcl Translation" => AnimationChannel {
-                        target: AnimationTarget::Translation(node_id),
-                        interpolation: Interpolation::Linear,
-                        times,
-                        values,
-                    },
+                    "Lcl Translation" => {
+                        // The offsets and pivots move every key by what they
+                        // move the node's resting translation.
+                        let pivot =
+                            model
+                                .frame
+                                .translation(Vec3::ZERO, model.rotation, model.scale);
+                        AnimationChannel {
+                            target: AnimationTarget::Translation(node_id),
+                            interpolation: Interpolation::Linear,
+                            times,
+                            values: values
+                                .chunks(3)
+                                .flat_map(|v| v.iter().zip(pivot.to_array()).map(|(v, p)| v + p))
+                                .collect(),
+                        }
+                    }
                     "Lcl Scaling" => AnimationChannel {
                         target: AnimationTarget::Scale(node_id),
                         interpolation: Interpolation::Linear,
@@ -726,12 +743,7 @@ impl<'d> Converter<'d> {
                             let rx = values.get(i * 3).copied().unwrap_or(0.0);
                             let ry = values.get(i * 3 + 1).copied().unwrap_or(0.0);
                             let rz = values.get(i * 3 + 2).copied().unwrap_or(0.0);
-                            let q = Quat::from_euler(
-                                EulerRot::XYZ,
-                                rx.to_radians(),
-                                ry.to_radians(),
-                                rz.to_radians(),
-                            );
+                            let q = model.frame.rotation(Vec3::new(rx, ry, rz));
                             quat_vals.extend_from_slice(&[q.x, q.y, q.z, q.w]);
                         }
                         AnimationChannel {
@@ -751,7 +763,15 @@ impl<'d> Converter<'d> {
             }
         }
 
-        Ok(b.build())
+        let mut scene = b.build();
+        for (fbx_id, &node_id) in &created_nodes {
+            if self.models[self.model_fbx[fbx_id]].hidden {
+                if let Some(node) = scene.node_mut(node_id) {
+                    node.extensions.insert(Hidden);
+                }
+            }
+        }
+        Ok(scene)
     }
 
     // ── Pass 1: object extractors ─────────────────────────────────────────────
@@ -818,8 +838,7 @@ impl<'d> Converter<'d> {
             let ny = normals.get(ni * 3 + 1).copied().unwrap_or(0.0) as f32;
             let nz = normals.get(ni * 3 + 2).copied().unwrap_or(0.0) as f32;
 
-            let mut vtx = Vertex::new(Vec3::new(px, py, pz))
-                .with_normal(Vec3::new(nx, ny, nz));
+            let mut vtx = Vertex::new(Vec3::new(px, py, pz)).with_normal(Vec3::new(nx, ny, nz));
 
             // Texture coordinates — one entry per LayerElementUV channel.
             for layer in &uv_layers {
@@ -1001,10 +1020,8 @@ impl<'d> Converter<'d> {
                         translation = Vec2::new(prop_f32(p, 4), prop_f32(p, 5));
                     }
                     Some("Scaling") => {
-                        scaling = Vec2::new(
-                            prop_f32_default(p, 4, 1.0),
-                            prop_f32_default(p, 5, 1.0),
-                        );
+                        scaling =
+                            Vec2::new(prop_f32_default(p, 4, 1.0), prop_f32_default(p, 5, 1.0));
                     }
                     // 0 repeats, 1 clamps.
                     Some("WrapModeU" | "WrapModeV") => {
@@ -1031,7 +1048,8 @@ impl<'d> Converter<'d> {
 
         let mut translation = Vec3::ZERO;
         let mut rotation_deg = Vec3::ZERO;
-        let mut pre_rot_deg = Vec3::ZERO;
+        let mut frame = NodeFrame::default();
+        let mut hidden = false;
         let mut scale = Vec3::ONE;
 
         if let Some(props) = node.child("Properties70") {
@@ -1047,9 +1065,14 @@ impl<'d> Converter<'d> {
                     "LclRotation" | "Lcl Rotation" => {
                         rotation_deg = Vec3::new(prop_f32(p, 4), prop_f32(p, 5), prop_f32(p, 6));
                     }
-                    "PreRotation" => {
-                        pre_rot_deg = Vec3::new(prop_f32(p, 4), prop_f32(p, 5), prop_f32(p, 6));
-                    }
+                    "Visibility" => hidden = prop_f32_default(p, 4, 1.0) < 0.5,
+                    "RotationOrder" => frame.rotation_order = prop_f32(p, 4) as i32,
+                    "PreRotation" => frame.pre_rotation_deg = prop_vec3(p),
+                    "PostRotation" => frame.post_rotation_deg = prop_vec3(p),
+                    "RotationOffset" => frame.rotation_offset = prop_vec3(p),
+                    "RotationPivot" => frame.rotation_pivot = prop_vec3(p),
+                    "ScalingOffset" => frame.scaling_offset = prop_vec3(p),
+                    "ScalingPivot" => frame.scaling_pivot = prop_vec3(p),
                     "LclScaling" | "Lcl Scaling" => {
                         scale = Vec3::new(
                             prop_f32_default(p, 4, 1.0),
@@ -1062,19 +1085,8 @@ impl<'d> Converter<'d> {
             }
         }
 
-        let pre_rotation = Quat::from_euler(
-            EulerRot::XYZ,
-            pre_rot_deg.x.to_radians(),
-            pre_rot_deg.y.to_radians(),
-            pre_rot_deg.z.to_radians(),
-        );
-        let lcl_rotation = Quat::from_euler(
-            EulerRot::XYZ,
-            rotation_deg.x.to_radians(),
-            rotation_deg.y.to_radians(),
-            rotation_deg.z.to_radians(),
-        );
-        let rotation = pre_rotation * lcl_rotation;
+        let rotation = frame.rotation(rotation_deg);
+        let translation = frame.translation(translation, rotation, scale);
 
         let idx = self.models.len();
         self.model_fbx.insert(id, idx);
@@ -1084,6 +1096,8 @@ impl<'d> Converter<'d> {
             translation,
             rotation,
             scale,
+            frame,
+            hidden,
         });
     }
 
@@ -1402,11 +1416,7 @@ fn layer_index(layer: &LayerData, flat_idx: usize, vert_idx: usize) -> usize {
         _ => flat_idx,
     };
     if layer.ref_mode == RefMode::IndexToDirect {
-        layer
-            .indices
-            .get(base)
-            .copied()
-            .unwrap_or(base as i32) as usize
+        layer.indices.get(base).copied().unwrap_or(base as i32) as usize
     } else {
         base
     }
@@ -1605,6 +1615,11 @@ fn fbx_opacity(
         (None, None) => 1.0,
     };
     alpha.clamp(0.0, 1.0)
+}
+
+/// The three numbers of a `Properties70` vector property.
+fn prop_vec3(node: &FbxNode) -> Vec3 {
+    Vec3::new(prop_f32(node, 4), prop_f32(node, 5), prop_f32(node, 6))
 }
 
 fn prop_f32_default(node: &FbxNode, idx: usize, default: f32) -> f32 {

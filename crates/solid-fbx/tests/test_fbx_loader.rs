@@ -171,3 +171,33 @@ fn loader_node_count_correct() {
         loaded.nodes.len()
     );
 }
+
+#[test]
+fn hidden_nodes_survive_a_round_trip() {
+    let mut scene = triangle_scene();
+    let id = scene.roots[0];
+    scene
+        .node_mut(id)
+        .unwrap()
+        .extensions
+        .insert(solid_rs::scene::Hidden);
+    for binary in [false, true] {
+        let mut buf = Vec::new();
+        if binary {
+            FbxSaver.save_binary(&scene, &mut buf).unwrap();
+        } else {
+            FbxSaver
+                .save(&scene, &mut buf, &SaveOptions::default())
+                .unwrap();
+        }
+        let loaded = FbxLoader
+            .load(&mut Cursor::new(buf), &LoadOptions::default())
+            .unwrap();
+        let hidden = loaded
+            .nodes
+            .iter()
+            .filter(|node| node.extensions.get::<solid_rs::scene::Hidden>().is_some())
+            .count();
+        assert_eq!(hidden, 1, "binary: {binary}");
+    }
+}
