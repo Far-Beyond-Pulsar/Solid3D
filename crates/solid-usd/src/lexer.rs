@@ -11,16 +11,6 @@ pub enum Token {
     Def,
     Over,
     Class,
-    Uniform,
-    Custom,
-    Prepend,
-    Append,
-    Rel,
-    Inherits,
-    References,
-    Payload,
-    VariantSet,
-    Variant,
 
     // ── Literals ─────────────────────────────────────────────────────────────
     /// Bare identifier or type token — `MyMesh`, `point3f`, `xformOp:translate`.
@@ -87,11 +77,11 @@ pub fn tokenise(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        // ── Double-quoted string ─────────────────────────────────────────────
-        if c == '"' {
+        // ── Quoted string ────────────────────────────────────────────────────
+        if c == '"' || c == '\'' {
             pos += 1;
             let mut s = String::new();
-            while pos < chars.len() && chars[pos] != '"' {
+            while pos < chars.len() && chars[pos] != c {
                 if chars[pos] == '\\' && pos + 1 < chars.len() {
                     pos += 1;
                     match chars[pos] {
@@ -111,6 +101,21 @@ pub fn tokenise(src: &str) -> Result<Vec<Token>, String> {
             }
             pos += 1; // closing "
             tokens.push(Token::StringLit(s));
+            continue;
+        }
+
+        // ── Asset path  @@@…@@@ (may contain `@`) ─────────────────────────────
+        if c == '@' && chars.get(pos + 1) == Some(&'@') && chars.get(pos + 2) == Some(&'@') {
+            pos += 3;
+            let start = pos;
+            while pos + 2 < chars.len()
+                && !(chars[pos] == '@' && chars[pos + 1] == '@' && chars[pos + 2] == '@')
+            {
+                pos += 1;
+            }
+            let s: String = chars[start..pos].iter().collect();
+            pos += 3;
+            tokens.push(Token::AssetPath(s));
             continue;
         }
 
@@ -140,9 +145,19 @@ pub fn tokenise(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
+        // ── `-inf` ───────────────────────────────────────────────────────────
+        if c == '-' && chars.get(pos + 1) == Some(&'i') {
+            pos += 1;
+            while pos < chars.len() && chars[pos].is_ascii_alphabetic() {
+                pos += 1;
+            }
+            tokens.push(Token::Float(f64::NEG_INFINITY));
+            continue;
+        }
+
         // ── Number  (optional leading minus handled as Ident '-' by caller) ──
         if c.is_ascii_digit()
-            || (c == '-' && chars.get(pos + 1).map_or(false, |n| n.is_ascii_digit()))
+            || (c == '-' && chars.get(pos + 1).is_some_and(|n| n.is_ascii_digit()))
         {
             let start = pos;
             if c == '-' {
@@ -230,19 +245,11 @@ fn keyword_or_ident(word: String) -> Token {
         "def" => Token::Def,
         "over" => Token::Over,
         "class" => Token::Class,
-        "uniform" => Token::Uniform,
-        "custom" => Token::Custom,
-        "prepend" => Token::Prepend,
-        "append" => Token::Append,
-        "rel" => Token::Rel,
-        "inherits" => Token::Inherits,
-        "references" => Token::References,
-        "payload" => Token::Payload,
-        "variantSet" => Token::VariantSet,
-        "variant" => Token::Variant,
         "true" => Token::Bool(true),
         "false" => Token::Bool(false),
         "None" => Token::None,
+        "inf" => Token::Float(f64::INFINITY),
+        "nan" => Token::Float(f64::NAN),
         _ => Token::Ident(word),
     }
 }
@@ -250,7 +257,7 @@ fn keyword_or_ident(word: String) -> Token {
 fn skip_whitespace_and_comments(chars: &[char], pos: &mut usize) {
     while *pos < chars.len() {
         let c = chars[*pos];
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' {
             *pos += 1;
         } else if c == '#' {
             // line comment — skip to end of line

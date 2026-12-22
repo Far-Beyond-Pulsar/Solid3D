@@ -1,6 +1,7 @@
 //! USD family loader — dispatches USDA (text), USDC (binary Crate), and USDZ (ZIP).
 
 use std::io::{Cursor, Read};
+use std::path::PathBuf;
 
 use solid_rs::{
     scene::scene::Scene,
@@ -8,7 +9,8 @@ use solid_rs::{
     SolidError,
 };
 
-use crate::{convert, parser, usdc, usdz, USD_FORMAT};
+use crate::compose::{Source, Stage};
+use crate::{import, parser, usdc, usdz, USD_FORMAT};
 
 pub struct UsdLoader;
 
@@ -55,26 +57,40 @@ impl Loader for UsdLoader {
         0.0
     }
 
-    fn load(&self, reader: &mut dyn ReadSeek, _options: &LoadOptions) -> Result<Scene, SolidError> {
+    fn needs_base_dir(&self) -> bool {
+        true
+    }
+
+    fn load(&self, reader: &mut dyn ReadSeek, options: &LoadOptions) -> Result<Scene, SolidError> {
         let mut data = Vec::new();
         reader.read_to_end(&mut data).map_err(SolidError::Io)?;
-
-        // --- USDC binary ---
-        if data.starts_with(b"PXR-USDC") {
-            let doc = usdc::read(&data)?;
-            return convert::doc_to_scene(&doc);
-        }
 
         // --- USDZ ZIP container ---
         if data.starts_with(b"PK\x03\x04") {
             let file = usdz::read(Cursor::new(&data))?;
-            return convert::doc_to_scene_with_assets(&file.doc, &file.assets);
+            let stage = Stage::new(file.doc, file.root_dir, Source::Archive(file.assets))?;
+            return import::stage_to_scene(stage);
         }
 
-        // --- USDA text ---
-        let src = std::str::from_utf8(&data)
-            .map_err(|e| SolidError::parse(format!("USD file is not valid UTF-8: {e}")))?;
-        let doc = parser::parse(src)?;
-        convert::doc_to_scene(&doc)
+        // --- USDC binary or USDA text ---
+        let doc = if data.starts_with(b"PXR-USDC") {
+            usdc::read(&data)?
+        } else {
+            let src = std::str::from_utf8(&data)
+                .map_err(|e| SolidError::parse(format!("USD file is not valid UTF-8: {e}")))?;
+            parser::parse(src)?
+        };
+        drop(data);
+
+        // Referenced layers are read from below the file's folder.
+        let base = options.base_dir.as_ref().map(|d| {
+            if d.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                d.clone()
+            }
+        });
+        let stage = Stage::new(doc, Vec::new(), Source::Disk(base))?;
+        import::stage_to_scene(stage)
     }
 }

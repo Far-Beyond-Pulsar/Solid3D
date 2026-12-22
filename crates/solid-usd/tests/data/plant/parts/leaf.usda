@@ -1,0 +1,35 @@
+#usda 1.0
+(
+    defaultPrim = "Leaf"
+)
+
+def Xform "Leaf"
+{
+    def Scope "Looks"
+    {
+        def Material "Green"
+        {
+            def Shader "Surface"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.1, 0.6, 0.1)
+                color3f inputs:diffuseColor.connect = </Leaf/Looks/Green/Albedo.outputs:rgb>
+            }
+
+            def Shader "Albedo"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @textures/leaf.png@
+            }
+        }
+    }
+
+    def Mesh "Blade"
+    {
+        uniform bool doubleSided = 1
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        rel material:binding = </Leaf/Looks/Green>
+    }
+}

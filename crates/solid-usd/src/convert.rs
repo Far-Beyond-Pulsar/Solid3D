@@ -1,491 +1,17 @@
-//! Bidirectional conversion between [`UsdDoc`] and [`Scene`].
-//!
-//! * [`doc_to_scene`] — walks the prim tree, expands USD Mesh prims into
-//!   SolidRS [`Mesh`] objects, maps `UsdPreviewSurface` to [`Material`], and
-//!   rebuilds the scene-graph hierarchy.
-//! * [`scene_to_doc`] — converts a [`Scene`] back to a [`UsdDoc`] using
-//!   `def Xform` / `def Mesh` / `def Material` prims and `UsdPreviewSurface`
-//!   shaders.
+//! [`Scene`] → [`UsdDoc`], for the USDA writer: `def Xform` / `def Mesh` /
+//! `def Material` prims and `UsdPreviewSurface` shaders. Loading is in
+//! [`crate::import`].
 
 use std::collections::HashMap;
 
-use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use glam::{Vec2, Vec3};
 
 use solid_rs::{
-    builder::SceneBuilder,
-    geometry::{Primitive, SkinWeights, Transform, Vertex},
-    scene::{
-        AlphaMode, Animation, AnimationChannel, AnimationTarget, Camera, DirectionalLight, Image,
-        ImageSource, Interpolation, Light, LightBase, Material, Mesh, OrthographicCamera,
-        PerspectiveCamera, PointLight, Projection, Scene, Skin, SpotLight, Texture,
-    },
+    scene::{ImageSource, Material, Mesh, Scene},
     SolidError,
 };
 
 use crate::document::{Attribute, Prim, Relationship, Specifier, StageMeta, UsdDoc, UsdValue};
-
-// ── doc → scene ───────────────────────────────────────────────────────────────
-
-/// Convert a [`UsdDoc`] into a SolidRS [`Scene`].
-pub fn doc_to_scene(doc: &UsdDoc) -> Result<Scene, SolidError> {
-    doc_to_scene_with_assets(doc, &Default::default())
-}
-
-/// Convert a [`UsdDoc`] into a SolidRS [`Scene`], resolving asset paths
-/// (e.g. texture files inside a USDZ archive) against `assets` when present.
-pub fn doc_to_scene_with_assets(
-    doc: &UsdDoc,
-    assets: &HashMap<String, (String, Vec<u8>)>,
-) -> Result<Scene, SolidError> {
-    let mut ctx = LoadCtx {
-        builder: SceneBuilder::new(),
-        mat_path_to_idx: HashMap::new(),
-        img_path_to_idx: HashMap::new(),
-        tex_count: 0,
-        assets,
-    };
-
-    // ── Stage name ────────────────────────────────────────────────────────
-    if let Some(dp) = &doc.meta.default_prim {
-        ctx.builder = SceneBuilder::named(dp.as_str());
-    }
-
-    // ── Materials pass (collect all Material prims first) ────────────────
-    for prim in &doc.root_prims {
-        collect_materials(prim, "/", &mut ctx)?;
-    }
-
-    // ── Scene graph pass ──────────────────────────────────────────────────
-    for prim in &doc.root_prims {
-        visit_prim(prim, "/", None, &mut ctx)?;
-    }
-
-    let mut scene = ctx.builder.build();
-    scene.metadata.source_format = Some("USDA 1.0".into());
-    if let Some(axis) = &doc.meta.up_axis {
-        scene.metadata.extra.insert(
-            "upAxis".into(),
-            solid_rs::value::Value::String(axis.clone()),
-        );
-    }
-
-    Ok(scene)
-}
-
-// ── Loading context ───────────────────────────────────────────────────────────
-
-struct LoadCtx<'a> {
-    builder: SceneBuilder,
-    mat_path_to_idx: HashMap<String, usize>,
-    img_path_to_idx: HashMap<String, usize>,
-    tex_count: usize,
-    assets: &'a HashMap<String, (String, Vec<u8>)>,
-}
-
-// ── Material collection ───────────────────────────────────────────────────────
-
-fn collect_materials(prim: &Prim, parent_path: &str, ctx: &mut LoadCtx) -> Result<(), SolidError> {
-    let path = prim.path(parent_path);
-
-    if prim.type_name == "Material" {
-        let mat = build_material(prim, &path, ctx);
-        let idx = ctx.builder.push_material(mat);
-        ctx.mat_path_to_idx.insert(path.clone(), idx);
-    }
-
-    for child in &prim.children {
-        collect_materials(child, &path, ctx)?;
-    }
-    Ok(())
-}
-
-fn build_material(prim: &Prim, _path: &str, ctx: &mut LoadCtx) -> Material {
-    let mut mat = Material::new(prim.name.clone());
-
-    // Find the UsdPreviewSurface shader child
-    let shader = prim.children.iter().find(|c| c.type_name == "Shader");
-
-    if let Some(shader) = shader {
-        if let Some(attr) = shader.attr("inputs:diffuseColor") {
-            if let Some(UsdValue::Vec3f([r, g, b])) = &attr.value {
-                mat.base_color_factor = Vec4::new(*r as f32, *g as f32, *b as f32, 1.0);
-            }
-        }
-        if let Some(attr) = shader.attr("inputs:emissiveColor") {
-            if let Some(UsdValue::Vec3f([r, g, b])) = &attr.value {
-                mat.emissive_factor = Vec3::new(*r as f32, *g as f32, *b as f32);
-            }
-        }
-        if let Some(attr) = shader.attr("inputs:roughness") {
-            if let Some(v) = attr_as_f32(attr) {
-                mat.roughness_factor = v;
-            }
-        }
-        if let Some(attr) = shader.attr("inputs:metallic") {
-            if let Some(v) = attr_as_f32(attr) {
-                mat.metallic_factor = v;
-            }
-        }
-        if let Some(attr) = shader.attr("inputs:opacity") {
-            let opacity = attr_as_f32(attr).unwrap_or(1.0);
-            if opacity < 1.0 {
-                mat.alpha_mode = AlphaMode::Blend;
-            }
-        }
-        if let Some(attr) = shader.attr("inputs:doubleSided") {
-            if let Some(UsdValue::Bool(v)) = &attr.value {
-                mat.double_sided = *v;
-            }
-        }
-        // Diffuse texture via a UVTexture shader child
-        if let Some(tex_shader) = prim
-            .children
-            .iter()
-            .find(|c| c.type_name == "Shader" && c.name != shader.name)
-        {
-            if let Some(file_attr) = tex_shader.attr("inputs:file") {
-                if let Some(UsdValue::Asset(path)) = &file_attr.value {
-                    let img_idx = *ctx.img_path_to_idx.entry(path.clone()).or_insert_with(|| {
-                        let name = path.clone();
-                        // Prefer the bytes embedded in a USDZ archive over a
-                        // bare URI (which cannot be resolved for zip contents).
-                        let source = ctx
-                            .assets
-                            .get(&crate::usdz::normalize_asset_path(path))
-                            .map(|(mime, data)| ImageSource::Embedded {
-                                mime_type: mime.clone(),
-                                data: data.clone(),
-                            })
-                            .unwrap_or_else(|| ImageSource::Uri(path.clone()));
-                        let img = Image {
-                            name,
-                            source,
-                            extensions: Default::default(),
-                        };
-                        ctx.builder.push_image(img)
-                    });
-                    let tex = Texture {
-                        name: path.clone(),
-                        image_index: img_idx,
-                        sampler: Default::default(),
-                        extensions: Default::default(),
-                    };
-                    let tex_idx = ctx.builder.push_texture(tex);
-                    ctx.tex_count += 1;
-                    mat.base_color_texture = Some(solid_rs::scene::TextureRef::new(tex_idx));
-                }
-            }
-        }
-    }
-
-    mat
-}
-
-// ── Prim visitor ─────────────────────────────────────────────────────────────
-
-fn visit_prim(
-    prim: &Prim,
-    parent_path: &str,
-    parent_id: Option<solid_rs::scene::NodeId>,
-    ctx: &mut LoadCtx,
-) -> Result<(), SolidError> {
-    let path = prim.path(parent_path);
-
-    // Skip pure Material subtrees — already processed
-    if prim.type_name == "Material" {
-        return Ok(());
-    }
-
-    let node_id = match parent_id {
-        None => ctx.builder.add_root_node(prim.name.clone()),
-        Some(p) => ctx.builder.add_child_node(p, prim.name.clone()),
-    };
-
-    // Transform
-    let xform = extract_xform(prim);
-    ctx.builder.set_transform(node_id, xform);
-
-    // Mesh geometry
-    if prim.type_name == "Mesh" {
-        if let Some(mesh) = build_mesh(prim, &path, ctx)? {
-            let mi = ctx.builder.push_mesh(mesh);
-            ctx.builder.attach_mesh(node_id, mi);
-        }
-    }
-
-    // Camera
-    if prim.type_name == "Camera" {
-        if let Some(cam) = build_camera(prim) {
-            let ci = ctx.builder.push_camera(cam);
-            ctx.builder.attach_camera(node_id, ci);
-        }
-    }
-
-    // Light
-    if prim.type_name.ends_with("Light") {
-        if let Some(light) = build_light(prim) {
-            let li = ctx.builder.push_light(light);
-            ctx.builder.attach_light(node_id, li);
-        }
-    }
-
-    for child in &prim.children {
-        visit_prim(child, &path, Some(node_id), ctx)?;
-    }
-
-    Ok(())
-}
-
-// ── Mesh construction ─────────────────────────────────────────────────────────
-
-fn build_mesh(prim: &Prim, path: &str, ctx: &mut LoadCtx) -> Result<Option<Mesh>, SolidError> {
-    let points = match prim.attr("points") {
-        Some(a) => match &a.value {
-            Some(UsdValue::Vec3fArray(v)) => v.clone(),
-            _ => return Ok(None),
-        },
-        None => return Ok(None),
-    };
-
-    let face_counts = prim
-        .attr("faceVertexCounts")
-        .and_then(|a| {
-            if let Some(UsdValue::IntArray(v)) = &a.value {
-                Some(v.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let face_indices = prim
-        .attr("faceVertexIndices")
-        .and_then(|a| {
-            if let Some(UsdValue::IntArray(v)) = &a.value {
-                Some(v.clone())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    // Optional per-vertex attributes
-    let normals = extract_vec3_array(prim, "normals");
-    let uvs = extract_vec2_array(prim, "primvars:st")
-        .or_else(|| extract_vec2_array(prim, "primvars:UVMap"))
-        .or_else(|| extract_vec2_array(prim, "primvars:uv"));
-    let uv_indices = prim
-        .attr("primvars:st:indices")
-        .or_else(|| prim.attr("primvars:UVMap:indices"))
-        .or_else(|| prim.attr("primvars:uv:indices"))
-        .and_then(|a| {
-            if let Some(UsdValue::IntArray(v)) = &a.value {
-                Some(v.clone())
-            } else {
-                None
-            }
-        });
-
-    let normal_indices = prim.attr("normals:indices").and_then(|a| {
-        if let Some(UsdValue::IntArray(v)) = &a.value {
-            Some(v.clone())
-        } else {
-            None
-        }
-    });
-
-    // Build interleaved vertex buffer by expanding per-face indices
-    let mut mesh = Mesh::new(prim.name.clone());
-
-    // Determine material binding
-    let mat_idx = prim
-        .rel("material:binding")
-        .and_then(|r| r.target.as_deref())
-        .and_then(|p| ctx.mat_path_to_idx.get(p))
-        .copied();
-
-    // Expand face-indexed geometry into a flat triangle list
-    let mut flat_indices: Vec<u32> = Vec::new();
-    let mut face_start = 0usize;
-
-    for &count in &face_counts {
-        let count = count as usize;
-        let face_verts: Vec<usize> = (0..count)
-            .map(|i| face_indices[face_start + i] as usize)
-            .collect();
-
-        // Fan-triangulate the face
-        for i in 1..(count - 1) {
-            for &vi in &[0, i, i + 1] {
-                let geom_idx = face_verts[vi];
-                let normal = normals.as_ref().map(|ns| {
-                    let idx = normal_indices
-                        .as_ref()
-                        .map_or(face_start + vi, |ni| ni[face_start + vi] as usize);
-                    let n = ns.get(idx).copied().unwrap_or([0.0, 1.0, 0.0]);
-                    Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32)
-                });
-                let uv = uvs.as_ref().and_then(|us| {
-                    let idx = uv_indices
-                        .as_ref()
-                        .map_or(face_start + vi, |ui| ui[face_start + vi] as usize);
-                    us.get(idx).map(|u| Vec2::new(u[0] as f32, u[1] as f32))
-                });
-
-                let pos = points.get(geom_idx).copied().unwrap_or([0.0, 0.0, 0.0]);
-                let mut v = Vertex::new(Vec3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32));
-                if let Some(n) = normal {
-                    v.normal = Some(n);
-                }
-                if let Some(u) = uv {
-                    v.uvs[0] = Some(u);
-                }
-
-                let vert_idx = mesh.vertices.len() as u32;
-                mesh.vertices.push(v);
-                flat_indices.push(vert_idx);
-            }
-        }
-
-        face_start += count;
-    }
-
-    if !flat_indices.is_empty() {
-        mesh.primitives
-            .push(Primitive::triangles(flat_indices, mat_idx));
-    }
-
-    // Warn but don't fail on empty meshes — USD allows placeholder prims
-    if mesh.is_empty() {
-        return Ok(None);
-    }
-
-    let _ = path; // used for context in future extensions
-    Ok(Some(mesh))
-}
-
-// ── Camera ────────────────────────────────────────────────────────────────────
-
-fn build_camera(prim: &Prim) -> Option<Camera> {
-    let projection_type = prim
-        .attr("projection")
-        .and_then(|a| {
-            if let Some(UsdValue::Token(t)) = &a.value {
-                Some(t.as_str())
-            } else {
-                None
-            }
-        })
-        .unwrap_or("perspective");
-
-    let projection = if projection_type == "orthographic" {
-        let h_aperture = attr_f64(prim, "horizontalAperture").unwrap_or(20.955);
-        let v_aperture = attr_f64(prim, "verticalAperture").unwrap_or(15.2908);
-        Projection::Orthographic(OrthographicCamera {
-            x_mag: h_aperture as f32,
-            y_mag: v_aperture as f32,
-            z_near: attr_f64(prim, "clippingRange").map_or(0.1, |v| v) as f32,
-            z_far: 100.0,
-        })
-    } else {
-        let fov = attr_f64(prim, "fov")
-            .or_else(|| {
-                // compute from horizontalAperture + focalLength
-                let ha = attr_f64(prim, "horizontalAperture")?;
-                let fl = attr_f64(prim, "focalLength")?;
-                Some(2.0 * (ha / (2.0 * fl)).atan())
-            })
-            .unwrap_or(0.785398) as f32;
-        Projection::Perspective(PerspectiveCamera {
-            fov_y: fov,
-            aspect_ratio: None,
-            z_near: 0.1,
-            z_far: Some(1000.0),
-        })
-    };
-
-    Some(Camera {
-        name: prim.name.clone(),
-        projection,
-        extensions: Default::default(),
-    })
-}
-
-// ── Lights ────────────────────────────────────────────────────────────────────
-
-fn build_light(prim: &Prim) -> Option<Light> {
-    let color = extract_color(prim, "inputs:color")
-        .or_else(|| extract_color(prim, "color"))
-        .unwrap_or(Vec3::ONE);
-    let intensity = attr_f64(prim, "inputs:intensity")
-        .or_else(|| attr_f64(prim, "intensity"))
-        .unwrap_or(1.0) as f32;
-    let base = LightBase {
-        name: prim.name.clone(),
-        color,
-        intensity,
-    };
-
-    let light = match prim.type_name.as_str() {
-        "PointLight" | "SphereLight" => Light::Point(PointLight {
-            base,
-            range: attr_f64(prim, "inputs:radius").map(|r| r as f32),
-            extensions: Default::default(),
-        }),
-        "DistantLight" => Light::Directional(DirectionalLight {
-            base,
-            extensions: Default::default(),
-        }),
-        "SpotLight" => {
-            let inner = attr_f64(prim, "inputs:shaping:cone:softness")
-                .map(|v| v as f32)
-                .unwrap_or(0.0);
-            let outer = attr_f64(prim, "inputs:shaping:cone:angle")
-                .map(|v| v.to_radians() as f32)
-                .unwrap_or(std::f32::consts::FRAC_PI_4);
-            Light::Spot(solid_rs::scene::SpotLight {
-                base,
-                range: None,
-                inner_cone_angle: inner,
-                outer_cone_angle: outer,
-                extensions: Default::default(),
-            })
-        }
-        _ => Light::Directional(DirectionalLight {
-            base,
-            extensions: Default::default(),
-        }),
-    };
-
-    Some(light)
-}
-
-// ── Transform extraction ──────────────────────────────────────────────────────
-
-fn extract_xform(prim: &Prim) -> Transform {
-    let translation = extract_vec3(prim, "xformOp:translate")
-        .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
-        .unwrap_or(Vec3::ZERO);
-
-    let scale = extract_vec3(prim, "xformOp:scale")
-        .map(|v| Vec3::new(v[0] as f32, v[1] as f32, v[2] as f32))
-        .unwrap_or(Vec3::ONE);
-
-    let rotation = extract_vec3(prim, "xformOp:rotateXYZ")
-        .map(|v| {
-            let rx = Quat::from_rotation_x((v[0] as f32).to_radians());
-            let ry = Quat::from_rotation_y((v[1] as f32).to_radians());
-            let rz = Quat::from_rotation_z((v[2] as f32).to_radians());
-            rz * ry * rx
-        })
-        .unwrap_or(Quat::IDENTITY);
-
-    Transform {
-        translation,
-        rotation,
-        scale,
-    }
-}
 
 // ── scene → doc ───────────────────────────────────────────────────────────────
 
@@ -503,6 +29,7 @@ pub fn scene_to_doc(scene: &Scene) -> Result<UsdDoc, SolidError> {
             Some(scene.name.clone())
         },
         doc: None,
+        sub_layers: Vec::new(),
         extra: HashMap::new(),
     };
 
@@ -583,11 +110,6 @@ fn build_material_prim(mat: &Material, idx: usize, scene: &Scene) -> Prim {
         "float",
         UsdValue::Float(mat.metallic_factor as f64),
     ));
-    shader.attributes.push(Attribute::new(
-        "inputs:doubleSided",
-        "bool",
-        UsdValue::Bool(mat.double_sided),
-    ));
 
     // Texture
     if let Some(tex_ref) = &mat.base_color_texture {
@@ -616,10 +138,10 @@ fn build_material_prim(mat: &Material, idx: usize, scene: &Scene) -> Prim {
     mat_prim.children.push(shader);
 
     // surface output
-    mat_prim.relationships.push(Relationship {
-        name: "outputs:surface".into(),
-        target: Some(format!("/Root/{mat_name}/{shader_name}.outputs:surface")),
-    });
+    mat_prim.relationships.push(Relationship::new(
+        "outputs:surface",
+        vec![format!("/Root/{mat_name}/{shader_name}.outputs:surface")],
+    ));
 
     mat_prim
 }
@@ -762,6 +284,17 @@ fn write_mesh_attrs(prim: &mut Prim, mesh: &Mesh, scene: &Scene) {
         UsdValue::Token("none".into()),
     ));
 
+    // Double-sidedness is a mesh property in USD.
+    let double_sided = mesh
+        .primitives
+        .iter()
+        .filter_map(|p| p.material_index.and_then(|i| scene.materials.get(i)))
+        .any(|m| m.double_sided);
+    if double_sided {
+        prim.attributes
+            .push(Attribute::new("doubleSided", "bool", UsdValue::Bool(true)).uniform());
+    }
+
     // Material binding
     if let Some(mat_idx) = mat_rel {
         if let Some(mat) = scene.materials.get(mat_idx) {
@@ -770,12 +303,15 @@ fn write_mesh_attrs(prim: &mut Prim, mesh: &Mesh, scene: &Scene) {
             } else {
                 mat.name.clone()
             });
-            // Assuming root prim is "Root"
-            let root_name = "Root";
-            prim.relationships.push(Relationship {
-                name: "material:binding".into(),
-                target: Some(format!("/{root_name}/{mat_name}")),
-            });
+            let root_name = if scene.name.is_empty() {
+                "Root"
+            } else {
+                &scene.name
+            };
+            prim.relationships.push(Relationship::new(
+                "material:binding",
+                vec![format!("/{root_name}/{mat_name}")],
+            ));
         }
     }
 }
@@ -803,58 +339,6 @@ fn mesh_to_faces(mesh: &Mesh) -> (Vec<i64>, Vec<i64>, Option<usize>) {
     }
 
     (face_counts, face_indices, mat_idx)
-}
-
-// ── Attribute helpers ─────────────────────────────────────────────────────────
-
-fn extract_vec3_array(prim: &Prim, name: &str) -> Option<Vec<[f64; 3]>> {
-    if let Some(UsdValue::Vec3fArray(v)) = prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(v.clone())
-    } else {
-        None
-    }
-}
-
-fn extract_vec2_array(prim: &Prim, name: &str) -> Option<Vec<[f64; 2]>> {
-    if let Some(UsdValue::Vec2fArray(v)) = prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(v.clone())
-    } else if let Some(UsdValue::Vec3fArray(v)) = prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(v.iter().map(|p| [p[0], p[1]]).collect())
-    } else {
-        None
-    }
-}
-
-fn extract_vec3(prim: &Prim, name: &str) -> Option<[f64; 3]> {
-    match prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(UsdValue::Vec3f(v)) => Some(*v),
-        _ => None,
-    }
-}
-
-fn attr_as_f32(attr: &Attribute) -> Option<f32> {
-    match &attr.value {
-        Some(UsdValue::Float(f)) => Some(*f as f32),
-        Some(UsdValue::Int(i)) => Some(*i as f32),
-        _ => None,
-    }
-}
-
-fn attr_f64(prim: &Prim, name: &str) -> Option<f64> {
-    match prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(UsdValue::Float(f)) => Some(*f),
-        Some(UsdValue::Int(i)) => Some(*i as f64),
-        Some(UsdValue::Vec2f(v)) => Some(v[0]), // e.g. clippingRange takes near
-        _ => None,
-    }
-}
-
-fn extract_color(prim: &Prim, name: &str) -> Option<Vec3> {
-    if let Some(UsdValue::Vec3f([r, g, b])) = prim.attr(name).and_then(|a| a.value.as_ref()) {
-        Some(Vec3::new(*r as f32, *g as f32, *b as f32))
-    } else {
-        None
-    }
 }
 
 /// Replace characters that are invalid in USD prim names.

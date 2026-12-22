@@ -3,25 +3,50 @@
 //! Consumes the token stream produced by [`crate::lexer::tokenise`] and
 //! builds a [`UsdDoc`](crate::document::UsdDoc).
 
-use crate::document::{Attribute, Prim, Relationship, Specifier, StageMeta, UsdDoc, UsdValue};
+use crate::document::{
+    Attribute, ListOp, Prim, Reference, Relationship, Specifier, StageMeta, UsdDoc, UsdValue,
+};
 use crate::lexer::{tokenise, Token};
 use solid_rs::SolidError;
+
+/// Deepest nesting of prims or values; deeper files are refused rather than
+/// overflowing the stack.
+const MAX_DEPTH: usize = 128;
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Parse a USDA source string into a [`UsdDoc`].
 pub fn parse(src: &str) -> Result<UsdDoc, SolidError> {
-    // Strip the `#usda 1.0` magic line — it looks like a comment to the lexer.
+    // The `#usda 1.0` magic line looks like a comment to the lexer.
     let tokens = tokenise(src).map_err(|e| SolidError::parse(format!("USDA lex: {e}")))?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_doc()
 }
 
-// ── Parser state ──────────────────────────────────────────────────────────────
+/// A value as written, before its declared type gives it a meaning.
+enum Raw {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Ident(String),
+    /// `@asset@`, optionally followed by `<prim>`.
+    Asset(String, String),
+    Path(String),
+    Tuple(Vec<Raw>),
+    Array(Vec<Raw>),
+    Dict,
+    None,
+}
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -31,40 +56,10 @@ impl Parser {
         self.tokens.get(self.pos)
     }
 
-    fn peek2(&self) -> Option<&Token> {
-        self.tokens.get(self.pos + 1)
-    }
-
-    fn advance(&mut self) -> Option<&Token> {
-        let t = self.tokens.get(self.pos);
+    fn advance(&mut self) -> Option<Token> {
+        let t = self.tokens.get(self.pos).cloned();
         self.pos += 1;
         t
-    }
-
-    fn expect_ident(&mut self) -> Result<String, SolidError> {
-        match self.advance() {
-            Some(Token::Ident(s)) => Ok(s.clone()),
-            Some(t) => Err(SolidError::parse(format!("expected identifier, got {t:?}"))),
-            None => Err(SolidError::parse("unexpected end of input")),
-        }
-    }
-
-    fn expect_string(&mut self) -> Result<String, SolidError> {
-        match self.advance() {
-            Some(Token::StringLit(s)) => Ok(s.clone()),
-            Some(t) => Err(SolidError::parse(format!("expected string, got {t:?}"))),
-            None => Err(SolidError::parse("unexpected end of input")),
-        }
-    }
-
-    fn expect(&mut self, expected: &Token) -> Result<(), SolidError> {
-        match self.advance() {
-            Some(t) if t == expected => Ok(()),
-            Some(t) => Err(SolidError::parse(format!(
-                "expected {expected:?}, got {t:?}"
-            ))),
-            None => Err(SolidError::parse("unexpected end of input")),
-        }
     }
 
     fn eat(&mut self, tok: &Token) -> bool {
@@ -76,486 +71,547 @@ impl Parser {
         }
     }
 
+    fn expect(&mut self, expected: &Token) -> Result<(), SolidError> {
+        match self.advance() {
+            Some(t) if t == *expected => Ok(()),
+            Some(t) => Err(SolidError::parse(format!(
+                "expected {expected:?}, got {t:?}"
+            ))),
+            None => Err(SolidError::parse("unexpected end of input")),
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String, SolidError> {
+        match self.advance() {
+            Some(Token::Ident(s)) => Ok(s),
+            t => Err(SolidError::parse(format!("expected identifier, got {t:?}"))),
+        }
+    }
+
+    fn expect_string(&mut self) -> Result<String, SolidError> {
+        match self.advance() {
+            Some(Token::StringLit(s)) => Ok(s),
+            t => Err(SolidError::parse(format!("expected string, got {t:?}"))),
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), SolidError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(SolidError::parse(format!(
+                "USDA nests deeper than {MAX_DEPTH} levels"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Skips a bracketed block; the current token is `open`.
+    fn skip_brackets(&mut self, open: &Token, close: &Token) -> Result<(), SolidError> {
+        let mut depth = 0usize;
+        while let Some(t) = self.advance() {
+            if t == *open {
+                depth += 1;
+            } else if t == *close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Err(SolidError::parse(format!("unclosed {open:?}")))
+    }
+
     // ── Document ─────────────────────────────────────────────────────────────
 
     fn parse_doc(&mut self) -> Result<UsdDoc, SolidError> {
         let mut doc = UsdDoc::new();
 
-        // Optional stage metadata block `( … )`
         if self.peek() == Some(&Token::LParen) {
             doc.meta = self.parse_stage_meta()?;
         }
 
-        // Root prims
         while self.pos < self.tokens.len() {
-            if let Some(prim) = self.parse_prim()? {
-                doc.root_prims.push(prim);
+            match self.peek() {
+                Some(Token::Def | Token::Over | Token::Class) => {
+                    let prim = self.parse_prim()?;
+                    doc.root_prims.push(prim);
+                }
+                // `reorder rootPrims = [...]` and the like.
+                Some(Token::LBracket) => self.skip_brackets(&Token::LBracket, &Token::RBracket)?,
+                _ => self.pos += 1,
             }
         }
 
         Ok(doc)
     }
 
-    // ── Stage metadata  ( key = value … ) ────────────────────────────────────
+    // ── Metadata blocks ( key = value … ) ────────────────────────────────────
 
-    fn parse_stage_meta(&mut self) -> Result<StageMeta, SolidError> {
+    /// Calls `entry` with the list-op qualifier (empty when none), the key and
+    /// the value of every entry of a parenthesised metadata block.
+    fn parse_metadata(&mut self, mut entry: impl FnMut(&str, &str, Raw)) -> Result<(), SolidError> {
         self.expect(&Token::LParen)?;
-        let mut meta = StageMeta::default();
-
-        while self.peek() != Some(&Token::RParen) && self.pos < self.tokens.len() {
-            // skip relationship/prepend qualifiers at stage level
-            self.eat(&Token::Prepend);
-            self.eat(&Token::Append);
-
-            let key = match self.advance() {
-                Some(Token::Ident(s)) => s.clone(),
-                Some(Token::RParen) => {
-                    self.pos -= 1;
-                    break;
+        loop {
+            match self.advance() {
+                Some(Token::RParen) => return Ok(()),
+                // A bare string is a comment on the object.
+                Some(Token::StringLit(_)) => continue,
+                Some(Token::Ident(first)) => {
+                    let (op, key) = if matches!(
+                        first.as_str(),
+                        "prepend" | "append" | "add" | "delete" | "reorder"
+                    ) {
+                        (first, self.expect_ident()?)
+                    } else {
+                        (String::new(), first)
+                    };
+                    self.expect(&Token::Equals)?;
+                    let value = self.parse_raw()?;
+                    entry(&op, &key, value);
                 }
-                Some(t) => return Err(SolidError::parse(format!("stage meta key: got {t:?}"))),
-                None => break,
-            };
-
-            self.expect(&Token::Equals)?;
-            let val = self.parse_value()?;
-
-            match key.as_str() {
-                "upAxis" => meta.up_axis = value_as_string(&val),
-                "defaultPrim" => meta.default_prim = value_as_string(&val),
-                "doc" => meta.doc = value_as_string(&val),
-                "metersPerUnit" => meta.meters_per_unit = value_as_f64(&val),
-                _ => {
-                    meta.extra.insert(key, format!("{val:?}"));
-                }
+                t => return Err(SolidError::parse(format!("metadata key: got {t:?}"))),
             }
         }
+    }
 
-        self.expect(&Token::RParen)?;
+    fn parse_stage_meta(&mut self) -> Result<StageMeta, SolidError> {
+        let mut meta = StageMeta::default();
+        self.parse_metadata(|_, key, value| match key {
+            "upAxis" => meta.up_axis = raw_string(&value),
+            "defaultPrim" => meta.default_prim = raw_string(&value),
+            "doc" => meta.doc = raw_string(&value),
+            "metersPerUnit" => meta.meters_per_unit = raw_number(&value),
+            "subLayers" => {
+                meta.sub_layers = raw_items(value)
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        Raw::Asset(a, _) => Some(a),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            _ => {}
+        })?;
         Ok(meta)
     }
 
     // ── Prim ─────────────────────────────────────────────────────────────────
 
-    fn parse_prim(&mut self) -> Result<Option<Prim>, SolidError> {
-        let specifier = match self.peek() {
-            Some(Token::Def) => {
-                self.advance();
-                Specifier::Def
-            }
-            Some(Token::Over) => {
-                self.advance();
-                Specifier::Over
-            }
-            Some(Token::Class) => {
-                self.advance();
-                Specifier::Class
-            }
-            _ => return Ok(None),
+    fn parse_prim(&mut self) -> Result<Prim, SolidError> {
+        self.enter()?;
+        let specifier = match self.advance() {
+            Some(Token::Def) => Specifier::Def,
+            Some(Token::Over) => Specifier::Over,
+            Some(Token::Class) => Specifier::Class,
+            t => return Err(SolidError::parse(format!("expected a prim, got {t:?}"))),
         };
 
-        // Optional type name — if the next token is a string literal, there is no type.
+        // `def Xform "Name"` or `def "Name"`.
         let type_name = match self.peek() {
-            Some(Token::Ident(_)) => {
-                if let Some(Token::StringLit(_)) = self.peek2() {
-                    // pattern: `def Xform "Name"`
-                    match self.advance() {
-                        Some(Token::Ident(s)) => s.clone(),
-                        _ => String::new(),
-                    }
-                } else {
-                    // pattern: `def "Name"` — untyped prim
-                    String::new()
-                }
-            }
+            Some(Token::Ident(_)) => self.expect_ident()?,
             _ => String::new(),
         };
-
         let name = self.expect_string()?;
-        self.expect(&Token::LBrace)?;
-
         let mut prim = Prim::new(specifier, type_name, name);
 
-        while self.peek() != Some(&Token::RBrace) && self.pos < self.tokens.len() {
-            self.parse_prim_body_item(&mut prim)?;
+        if self.peek() == Some(&Token::LParen) {
+            let meta = &mut prim.composition;
+            self.parse_metadata(|op, key, value| match key {
+                "references" => set_list(&mut meta.references, op, value, raw_reference),
+                "payload" => set_list(&mut meta.payloads, op, value, raw_reference),
+                "inherits" => set_list(&mut meta.inherits, op, value, |v| match v {
+                    Raw::Path(p) => Some(p),
+                    _ => None,
+                }),
+                "active" => meta.active = raw_bool(&value),
+                "instanceable" => meta.instanceable = raw_bool(&value),
+                "variantSets" | "specializes" => meta.unsupported.push(key.to_string()),
+                _ => {}
+            })?;
         }
 
-        self.expect(&Token::RBrace)?;
-        Ok(Some(prim))
+        self.expect(&Token::LBrace)?;
+        loop {
+            match self.peek() {
+                Some(Token::RBrace) => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(SolidError::parse("unclosed prim")),
+                _ => self.parse_prim_body_item(&mut prim)?,
+            }
+        }
+        self.depth -= 1;
+        Ok(prim)
     }
 
     fn parse_prim_body_item(&mut self, prim: &mut Prim) -> Result<(), SolidError> {
-        // Skip qualifiers
-        let _custom = self.eat(&Token::Custom);
-        let _prepend = self.eat(&Token::Prepend);
-        let _append = self.eat(&Token::Append);
-        let uniform = self.eat(&Token::Uniform);
-
-        match self.peek().cloned() {
-            // ── Nested prim ────────────────────────────────────────────────
-            Some(Token::Def) | Some(Token::Over) | Some(Token::Class) => {
-                if let Some(child) = self.parse_prim()? {
-                    prim.children.push(child);
-                }
-            }
-
-            // ── Relationship  rel name = <target> ─────────────────────────
-            Some(Token::Rel) => {
-                self.advance();
-                // relationship name may be qualified with colons (material:binding)
-                let name = self.parse_qualified_name()?;
-                let target = if self.eat(&Token::Equals) {
-                    match self.peek().cloned() {
-                        Some(Token::SdfPath(p)) => {
-                            self.advance();
-                            Some(p)
-                        }
-                        Some(Token::None) => {
-                            self.advance();
-                            None
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                prim.relationships.push(Relationship { name, target });
-            }
-
-            // ── Attribute or inherit/variant-set/references (skip) ─────────
-            Some(Token::Ident(type_name)) => {
-                // Could be:
-                // 1. `TypeName attrName = value`   (attribute)
-                // 2. `inherits = <path>`            (skip)
-                // 3. `references = @file@`          (skip)
-                // 4. `variantSet "name" = { … }`    (skip)
-
-                // Peek ahead two tokens to distinguish attribute from keywords
-                if type_name == "inherits" || type_name == "references" || type_name == "payload" {
-                    // skip to next `}` or next prim/attr start
-                    self.advance(); // consume keyword
-                                    // skip optional = and value tokens until we reach a brace or new prim
-                    if self.eat(&Token::Equals) {
-                        self.skip_value();
-                    }
-                    return Ok(());
-                }
-
-                if type_name == "variantSet" {
-                    self.skip_to_matching_brace();
-                    return Ok(());
-                }
-
-                self.advance(); // consume type name
-
-                let attr_name = self.parse_qualified_name()?;
-
-                if self.eat(&Token::Equals) {
-                    let val = self.parse_value()?;
-                    let mut attr = Attribute::new(attr_name, type_name, val);
-                    attr.uniform = uniform;
-                    prim.attributes.push(attr);
-                } else {
-                    // Declaration without value — still record it.
-                    let attr = Attribute {
-                        name: attr_name,
-                        type_name,
-                        value: None,
-                        uniform,
-                    };
-                    prim.attributes.push(attr);
-                }
-            }
-
-            Some(Token::Inherits)
-            | Some(Token::References)
-            | Some(Token::Payload)
-            | Some(Token::VariantSet)
-            | Some(Token::Variant) => {
-                self.skip_to_next_statement();
-            }
-
-            _ => {
-                // Unknown token — skip it to avoid getting stuck.
-                self.advance();
-            }
+        if matches!(self.peek(), Some(Token::Def | Token::Over | Token::Class)) {
+            let child = self.parse_prim()?;
+            prim.children.push(child);
+            return Ok(());
         }
 
+        let mut uniform = false;
+        let type_name = loop {
+            match self.advance() {
+                Some(Token::Ident(word)) => match word.as_str() {
+                    "custom" | "prepend" | "append" | "add" | "varying" | "config" => {}
+                    // Edits to weaker opinions that the loader does not apply.
+                    "delete" | "reorder" => return self.skip_property(),
+                    "uniform" => uniform = true,
+                    "variantSet" => {
+                        self.expect_string()?;
+                        self.expect(&Token::Equals)?;
+                        if !prim
+                            .composition
+                            .unsupported
+                            .iter()
+                            .any(|u| u == "variantSets")
+                        {
+                            prim.composition.unsupported.push("variantSets".into());
+                        }
+                        return self.skip_brackets(&Token::LBrace, &Token::RBrace);
+                    }
+                    _ => break word,
+                },
+                // Unknown token: step over it.
+                _ => return Ok(()),
+            }
+        };
+
+        if type_name == "rel" {
+            let name = self.expect_ident()?;
+            let mut targets = Vec::new();
+            if self.eat(&Token::Equals) {
+                for item in raw_items(self.parse_raw()?) {
+                    if let Raw::Path(p) = item {
+                        targets.push(p);
+                    }
+                }
+            }
+            self.skip_optional_metadata()?;
+            prim.relationships.push(Relationship::new(name, targets));
+            return Ok(());
+        }
+
+        let mut name = self.expect_ident()?;
+        let mut suffix = String::new();
+        if self.eat(&Token::Dot) {
+            suffix = self.expect_ident()?;
+        }
+        let mut value = None;
+        let mut interpolation = None;
+        if self.eat(&Token::Equals) {
+            match suffix.as_str() {
+                "timeSamples" => value = self.parse_time_samples(&type_name)?,
+                "connect" => {
+                    // Kept as `name.connect`, a relationship to the source.
+                    let targets = raw_items(self.parse_raw()?)
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            Raw::Path(p) => Some(p),
+                            _ => None,
+                        })
+                        .collect();
+                    name.push_str(".connect");
+                    prim.relationships.push(Relationship::new(name, targets));
+                    return self.skip_optional_metadata();
+                }
+                _ => {
+                    let raw = self.parse_raw()?;
+                    value = typed_value(&type_name, raw);
+                }
+            }
+        }
+        if self.peek() == Some(&Token::LParen) {
+            self.parse_metadata(|_, key, v| {
+                if key == "interpolation" {
+                    interpolation = raw_string(&v);
+                }
+            })?;
+        }
+        if let Some(mode) = interpolation {
+            prim.attributes.push(Attribute::new(
+                format!("{name}:interpolation"),
+                "token",
+                UsdValue::Token(mode),
+            ));
+        }
+
+        // `x.timeSamples` fills in `x`; a default wins over it.
+        if let Some(existing) = prim.attributes.iter_mut().find(|a| a.name == name) {
+            if (suffix.is_empty() && value.is_some()) || existing.value.is_none() {
+                existing.value = value;
+            }
+            return Ok(());
+        }
+        prim.attributes.push(Attribute {
+            name,
+            type_name,
+            value,
+            uniform,
+        });
         Ok(())
     }
 
-    // ── Value parsing ─────────────────────────────────────────────────────────
-
-    fn parse_value(&mut self) -> Result<UsdValue, SolidError> {
-        match self.peek().cloned() {
-            Some(Token::Bool(b)) => {
-                self.advance();
-                Ok(UsdValue::Bool(b))
-            }
-            Some(Token::None) => {
-                self.advance();
-                Ok(UsdValue::String("None".into()))
-            }
-            Some(Token::Int(i)) => {
-                self.advance();
-                Ok(UsdValue::Int(i))
-            }
-            Some(Token::Float(f)) => {
-                self.advance();
-                Ok(UsdValue::Float(f))
-            }
-            Some(Token::StringLit(s)) => {
-                self.advance();
-                Ok(UsdValue::String(s))
-            }
-            Some(Token::AssetPath(s)) => {
-                self.advance();
-                Ok(UsdValue::Asset(s))
-            }
-            Some(Token::SdfPath(s)) => {
-                self.advance();
-                Ok(UsdValue::String(s))
-            }
-            Some(Token::Ident(s)) => {
-                self.advance();
-                Ok(UsdValue::Token(s))
-            }
-            Some(Token::LParen) => self.parse_tuple(),
-            Some(Token::LBracket) => self.parse_array(),
-            // Time-sampled block  { time: value, ... }  → extract first keyframe value
-            Some(Token::LBrace) => self.parse_time_samples(),
-            Some(t) => Err(SolidError::parse(format!("expected value, got {t:?}"))),
-            None => Err(SolidError::parse("unexpected end of input in value")),
-        }
-    }
-
-    /// Parse `(a, b)` or `(a, b, c)` tuples.
-    fn parse_tuple(&mut self) -> Result<UsdValue, SolidError> {
-        self.expect(&Token::LParen)?;
-        let mut nums: Vec<f64> = Vec::new();
-        while self.peek() != Some(&Token::RParen) {
-            nums.push(self.parse_number()?);
-            self.eat(&Token::Comma);
-        }
-        self.expect(&Token::RParen)?;
-        match nums.len() {
-            2 => Ok(UsdValue::Vec2f([nums[0], nums[1]])),
-            3 => Ok(UsdValue::Vec3f([nums[0], nums[1], nums[2]])),
-            4 => Ok(UsdValue::Vec4f([nums[0], nums[1], nums[2], nums[3]])),
-            n => Err(SolidError::parse(format!("unsupported tuple length {n}"))),
-        }
-    }
-
-    /// Parse `[value, value, …]` arrays.
-    fn parse_array(&mut self) -> Result<UsdValue, SolidError> {
-        self.expect(&Token::LBracket)?;
-
-        if self.peek() == Some(&Token::RBracket) {
-            self.advance();
-            return Ok(UsdValue::Vec3fArray(vec![]));
-        }
-
-        // Peek to determine element type.
-        match self.peek().cloned() {
-            Some(Token::LParen) => {
-                // array of tuples
-                let mut items: Vec<[f64; 3]> = Vec::new();
-                while self.peek() != Some(&Token::RBracket) {
-                    self.expect(&Token::LParen)?;
-                    let a = self.parse_number()?;
-                    self.eat(&Token::Comma);
-                    let b = self.parse_number()?;
-                    self.eat(&Token::Comma);
-                    // optional third element
-                    let c = if self.peek() != Some(&Token::RParen) {
-                        let v = self.parse_number()?;
-                        self.eat(&Token::Comma);
-                        v
-                    } else {
-                        0.0
-                    };
-                    self.expect(&Token::RParen)?;
-                    items.push([a, b, c]);
-                    self.eat(&Token::Comma);
+    fn skip_property(&mut self) -> Result<(), SolidError> {
+        while let Some(t) = self.peek() {
+            match t {
+                Token::Equals => {
+                    self.pos += 1;
+                    self.parse_raw()?;
+                    return self.skip_optional_metadata();
                 }
-                self.expect(&Token::RBracket)?;
-                Ok(UsdValue::Vec3fArray(items))
-            }
-            Some(Token::Int(_)) => {
-                let mut items: Vec<i64> = Vec::new();
-                while self.peek() != Some(&Token::RBracket) {
-                    items.push(self.parse_int()?);
-                    self.eat(&Token::Comma);
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(UsdValue::IntArray(items))
-            }
-            Some(Token::Float(_)) => {
-                let mut items: Vec<f64> = Vec::new();
-                while self.peek() != Some(&Token::RBracket) {
-                    items.push(self.parse_number()?);
-                    self.eat(&Token::Comma);
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(UsdValue::FloatArray(items))
-            }
-            Some(Token::StringLit(_)) => {
-                let mut items: Vec<String> = Vec::new();
-                while self.peek() != Some(&Token::RBracket) {
-                    items.push(self.expect_string()?);
-                    self.eat(&Token::Comma);
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(UsdValue::StringArray(items))
-            }
-            Some(Token::Ident(_)) => {
-                let mut items: Vec<String> = Vec::new();
-                while self.peek() != Some(&Token::RBracket) {
-                    items.push(self.expect_ident()?);
-                    self.eat(&Token::Comma);
-                }
-                self.expect(&Token::RBracket)?;
-                Ok(UsdValue::TokenArray(items))
-            }
-            _ => {
-                // Unknown array — skip and return empty
-                self.skip_brackets(Token::LBracket, Token::RBracket);
-                Ok(UsdValue::Vec3fArray(vec![]))
+                Token::RBrace | Token::Def | Token::Over | Token::Class => break,
+                _ => self.pos += 1,
             }
         }
+        Ok(())
     }
 
-    fn parse_number(&mut self) -> Result<f64, SolidError> {
-        match self.advance() {
-            Some(Token::Float(f)) => Ok(*f),
-            Some(Token::Int(i)) => Ok(*i as f64),
-            Some(t) => Err(SolidError::parse(format!("expected number, got {t:?}"))),
-            None => Err(SolidError::parse("unexpected end of input")),
+    fn skip_optional_metadata(&mut self) -> Result<(), SolidError> {
+        if self.peek() == Some(&Token::LParen) {
+            self.skip_brackets(&Token::LParen, &Token::RParen)?;
         }
+        Ok(())
     }
 
-    fn parse_int(&mut self) -> Result<i64, SolidError> {
-        match self.advance() {
-            Some(Token::Int(i)) => Ok(*i),
-            Some(Token::Float(f)) => Ok(*f as i64),
-            Some(t) => Err(SolidError::parse(format!("expected integer, got {t:?}"))),
-            None => Err(SolidError::parse("unexpected end of input")),
-        }
-    }
-
-    /// Parses a (possibly colon-qualified) name like `xformOp:translate`.
-    /// Since the lexer already merges colons into identifiers for most cases,
-    /// this is usually just `expect_ident()`.
-    fn parse_qualified_name(&mut self) -> Result<String, SolidError> {
-        self.expect_ident()
-    }
-
-    // ── Skip helpers ─────────────────────────────────────────────────────────
-
-    fn skip_value(&mut self) {
-        match self.peek().cloned() {
-            Some(Token::LParen) => {
-                self.skip_brackets(Token::LParen, Token::RParen);
-            }
-            Some(Token::LBracket) => {
-                self.skip_brackets(Token::LBracket, Token::RBracket);
-            }
-            Some(Token::LBrace) => {
-                self.skip_brackets(Token::LBrace, Token::RBrace);
-            }
-            _ => {
-                self.advance();
-            }
-        }
-    }
-
-    fn skip_brackets(&mut self, open: Token, close: Token) {
-        let mut depth = 0usize;
-        while self.pos < self.tokens.len() {
-            if self.tokens[self.pos] == open {
-                depth += 1;
-            }
-            if self.tokens[self.pos] == close {
-                depth -= 1;
-                self.pos += 1;
-                if depth == 0 {
-                    break;
-                }
-                continue;
-            }
-            self.pos += 1;
-        }
-    }
-
-    fn skip_to_matching_brace(&mut self) {
-        self.skip_brackets(Token::LBrace, Token::RBrace);
-    }
-
-    fn skip_to_next_statement(&mut self) {
-        // advance until we see something that looks like a new prim keyword,
-        // attribute type, or closing brace.
-        while self.pos < self.tokens.len() {
-            match self.peek() {
-                Some(Token::Def) | Some(Token::Over) | Some(Token::Class) | Some(Token::RBrace) => {
-                    break
-                }
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-    }
-
-    /// Parse a time-samples block `{ time: value, ... }` and return the first
-    /// sample's value (or a placeholder).
-    fn parse_time_samples(&mut self) -> Result<UsdValue, SolidError> {
+    /// `{ time: value, ... }`: the first sample.
+    fn parse_time_samples(&mut self, type_name: &str) -> Result<Option<UsdValue>, SolidError> {
         self.expect(&Token::LBrace)?;
-        let mut first_val: Option<UsdValue> = None;
-
-        while self.peek() != Some(&Token::RBrace) && self.pos < self.tokens.len() {
-            // time key — may be a number or ident
-            match self.peek().cloned() {
-                Some(Token::Float(_)) | Some(Token::Int(_)) | Some(Token::Ident(_)) => {
-                    self.advance();
-                }
-                _ => {
-                    self.advance();
-                    continue;
-                }
-            }
-            self.eat(&Token::Colon);
-            match self.parse_value() {
-                Ok(v) => {
-                    if first_val.is_none() {
-                        first_val = Some(v);
+        let mut first = None;
+        loop {
+            match self.advance() {
+                Some(Token::RBrace) => return Ok(first),
+                Some(Token::Comma) => {}
+                Some(Token::Int(_) | Token::Float(_)) => {
+                    self.expect(&Token::Colon)?;
+                    let raw = self.parse_raw()?;
+                    if first.is_none() {
+                        first = typed_value(type_name, raw);
                     }
                 }
-                Err(_) => {
-                    self.skip_value();
-                }
+                t => return Err(SolidError::parse(format!("time sample: got {t:?}"))),
             }
-            self.eat(&Token::Comma);
         }
-        self.expect(&Token::RBrace)?;
-        Ok(first_val.unwrap_or(UsdValue::String("timeSamples".into())))
+    }
+
+    // ── Values ───────────────────────────────────────────────────────────────
+
+    fn parse_raw(&mut self) -> Result<Raw, SolidError> {
+        Ok(match self.peek() {
+            Some(Token::LBrace) => {
+                self.skip_brackets(&Token::LBrace, &Token::RBrace)?;
+                Raw::Dict
+            }
+            Some(Token::LParen) => Raw::Tuple(self.parse_list(&Token::RParen)?),
+            Some(Token::LBracket) => Raw::Array(self.parse_list(&Token::RBracket)?),
+            _ => match self.advance() {
+                Some(Token::Bool(b)) => Raw::Bool(b),
+                Some(Token::None) => Raw::None,
+                Some(Token::Int(i)) => Raw::Int(i),
+                Some(Token::Float(f)) => Raw::Float(f),
+                Some(Token::StringLit(s)) => Raw::Str(s),
+                Some(Token::Ident(s)) => Raw::Ident(s),
+                Some(Token::SdfPath(s)) => Raw::Path(s),
+                Some(Token::AssetPath(asset)) => {
+                    let mut prim = String::new();
+                    if let Some(Token::SdfPath(p)) = self.peek().cloned() {
+                        self.pos += 1;
+                        prim = p;
+                    }
+                    // A layer offset `(offset = …)` only affects time.
+                    self.skip_optional_metadata()?;
+                    Raw::Asset(asset, prim)
+                }
+                t => return Err(SolidError::parse(format!("expected value, got {t:?}"))),
+            },
+        })
+    }
+
+    /// The items of a tuple or array; the current token opens it.
+    fn parse_list(&mut self, close: &Token) -> Result<Vec<Raw>, SolidError> {
+        self.enter()?;
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            if self.eat(close) {
+                break;
+            }
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            items.push(self.parse_raw()?);
+        }
+        self.depth -= 1;
+        Ok(items)
     }
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Raw value interpretation ─────────────────────────────────────────────────
 
-fn value_as_string(v: &UsdValue) -> Option<String> {
+fn raw_string(v: &Raw) -> Option<String> {
     match v {
-        UsdValue::String(s) | UsdValue::Token(s) => Some(s.clone()),
+        Raw::Str(s) | Raw::Ident(s) => Some(s.clone()),
         _ => None,
     }
 }
 
-fn value_as_f64(v: &UsdValue) -> Option<f64> {
+fn raw_number(v: &Raw) -> Option<f64> {
     match v {
-        UsdValue::Float(f) => Some(*f),
-        UsdValue::Int(i) => Some(*i as f64),
+        Raw::Float(f) => Some(*f),
+        Raw::Int(i) => Some(*i as f64),
+        Raw::Bool(b) => Some(f64::from(u8::from(*b))),
         _ => None,
     }
+}
+
+fn raw_bool(v: &Raw) -> Option<bool> {
+    match v {
+        Raw::Bool(b) => Some(*b),
+        Raw::Int(i) => Some(*i != 0),
+        _ => None,
+    }
+}
+
+/// A list written either as `[a, b]` or as a single item.
+fn raw_items(v: Raw) -> Vec<Raw> {
+    match v {
+        Raw::Array(items) => items,
+        Raw::None => Vec::new(),
+        other => vec![other],
+    }
+}
+
+fn raw_reference(v: Raw) -> Option<Reference> {
+    match v {
+        Raw::Asset(asset, prim_path) => Some(Reference { asset, prim_path }),
+        Raw::Path(prim_path) => Some(Reference {
+            asset: String::new(),
+            prim_path,
+        }),
+        _ => None,
+    }
+}
+
+fn set_list<T>(list: &mut ListOp<T>, op: &str, value: Raw, item: impl Fn(Raw) -> Option<T>) {
+    let items: Vec<T> = raw_items(value).into_iter().filter_map(item).collect();
+    match op {
+        "prepend" => list.prepended.extend(items),
+        "append" | "add" => list.appended.extend(items),
+        "delete" => list.deleted.extend(items),
+        "reorder" => {}
+        _ => list.explicit = Some(items),
+    }
+}
+
+/// The components of a tuple of numbers, `N` long.
+fn tuple<const N: usize>(v: &Raw) -> Option<[f64; N]> {
+    let Raw::Tuple(items) = v else {
+        return None;
+    };
+    if items.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (o, i) in out.iter_mut().zip(items) {
+        *o = raw_number(i)?;
+    }
+    Some(out)
+}
+
+/// USDA writes quaternions `(w, x, y, z)`; documents hold `x, y, z, w`.
+fn quat(q: [f64; 4]) -> [f64; 4] {
+    [q[1], q[2], q[3], q[0]]
+}
+
+fn typed_value(type_name: &str, raw: Raw) -> Option<UsdValue> {
+    let is_quat = type_name.starts_with("quat");
+    Some(match raw {
+        Raw::None => UsdValue::Blocked,
+        Raw::Bool(b) => UsdValue::Bool(b),
+        Raw::Int(i) => UsdValue::Int(i),
+        Raw::Float(f) => UsdValue::Float(f),
+        Raw::Str(s) if type_name == "token" => UsdValue::Token(s),
+        Raw::Str(s) => UsdValue::String(s),
+        Raw::Ident(s) => UsdValue::Token(s),
+        Raw::Asset(a, _) => UsdValue::Asset(a),
+        Raw::Path(p) => UsdValue::String(p),
+        Raw::Dict => return None,
+        Raw::Tuple(items) => {
+            let raw = Raw::Tuple(items);
+            if let Some(v) = tuple::<2>(&raw) {
+                UsdValue::Vec2f(v)
+            } else if let Some(v) = tuple::<3>(&raw) {
+                UsdValue::Vec3f(v)
+            } else if let Some(v) = tuple::<4>(&raw) {
+                UsdValue::Vec4f(if is_quat { quat(v) } else { v })
+            } else if let Raw::Tuple(rows) = &raw {
+                // matrix4d: four rows of four.
+                if rows.len() != 4 {
+                    return None;
+                }
+                let mut m = [[0.0; 4]; 4];
+                for (out, row) in m.iter_mut().zip(rows) {
+                    *out = tuple::<4>(row)?;
+                }
+                UsdValue::Matrix4d(m)
+            } else {
+                return None;
+            }
+        }
+        Raw::Array(items) => return typed_array(type_name, items),
+    })
+}
+
+fn typed_array(type_name: &str, items: Vec<Raw>) -> Option<UsdValue> {
+    let element = type_name.trim_end_matches("[]");
+    let is_int = matches!(
+        element,
+        "int" | "int64" | "uint" | "uint64" | "uchar" | "bool"
+    );
+    let is_float = matches!(element, "float" | "double" | "half" | "timecode");
+    Some(match items.first() {
+        None if is_int => UsdValue::IntArray(Vec::new()),
+        None if is_float => UsdValue::FloatArray(Vec::new()),
+        None if element == "token" => UsdValue::TokenArray(Vec::new()),
+        None => UsdValue::Vec3fArray(Vec::new()),
+        Some(Raw::Tuple(first)) => match first.len() {
+            2 => UsdValue::Vec2fArray(items.iter().map(tuple::<2>).collect::<Option<_>>()?),
+            3 => UsdValue::Vec3fArray(items.iter().map(tuple::<3>).collect::<Option<_>>()?),
+            4 => {
+                let is_quat = element.starts_with("quat");
+                UsdValue::Vec4fArray(
+                    items
+                        .iter()
+                        .map(|i| tuple::<4>(i).map(|v| if is_quat { quat(v) } else { v }))
+                        .collect::<Option<_>>()?,
+                )
+            }
+            _ => return None,
+        },
+        Some(Raw::Str(_) | Raw::Ident(_)) => {
+            let strings = items.iter().map(raw_string).collect::<Option<Vec<_>>>()?;
+            if element == "string" {
+                UsdValue::StringArray(strings)
+            } else {
+                UsdValue::TokenArray(strings)
+            }
+        }
+        Some(Raw::Int(_) | Raw::Bool(_)) if !is_float => UsdValue::IntArray(
+            items
+                .iter()
+                .map(|i| match i {
+                    Raw::Int(v) => Some(*v),
+                    Raw::Float(v) => Some(*v as i64),
+                    Raw::Bool(v) => Some(i64::from(*v)),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?,
+        ),
+        Some(_) => UsdValue::FloatArray(items.iter().map(raw_number).collect::<Option<_>>()?),
+    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -603,5 +659,57 @@ def Xform "World" {
         } else {
             panic!("points should be Vec3fArray");
         }
+    }
+
+    #[test]
+    fn parse_composition_metadata_and_typed_values() {
+        let doc = parse(
+            r#"#usda 1.0
+( subLayers = [@a.usda@ (offset = 2)] )
+def Xform "A" (
+    prepend references = [@b.usda@</B>, </C>]
+    payload = @p.usdc@
+    instanceable = true
+    customData = { dictionary d = { string s = "}" } }
+)
+{
+    quatf[] orientations = [(1, 0, 0, 0)]
+    matrix4d xformOp:transform = ( (1,0,0,0), (0,1,0,0), (0,0,1,0), (5,6,7,1) )
+    float3 xformOp:translate.timeSamples = { 1: (1, 2, 3), 2: (4, 5, 6) }
+    rel prototypes = [</A/X>, </A/Y>]
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(doc.meta.sub_layers, ["a.usda"]);
+        let a = doc.root_prim("A").unwrap();
+        assert_eq!(a.composition.references.prepended.len(), 2);
+        assert_eq!(a.composition.references.prepended[0].prim_path, "/B");
+        assert_eq!(
+            a.composition.payloads.explicit.as_ref().unwrap()[0].asset,
+            "p.usdc"
+        );
+        assert_eq!(a.composition.instanceable, Some(true));
+        assert_eq!(
+            a.attr("orientations").unwrap().value,
+            Some(UsdValue::Vec4fArray(vec![[0.0, 0.0, 0.0, 1.0]]))
+        );
+        assert!(matches!(
+            a.attr("xformOp:transform").unwrap().value,
+            Some(UsdValue::Matrix4d(m)) if m[3] == [5.0, 6.0, 7.0, 1.0]
+        ));
+        assert_eq!(
+            a.attr("xformOp:translate").unwrap().value,
+            Some(UsdValue::Vec3f([1.0, 2.0, 3.0]))
+        );
+        assert_eq!(a.rel("prototypes").unwrap().targets, ["/A/X", "/A/Y"]);
+    }
+
+    #[test]
+    fn hostile_nesting_is_refused() {
+        let src = format!("def \"A\" {{ int[] a = {} }}", "[".repeat(100_000));
+        assert!(parse(&src).is_err());
+        let src = "def \"A\" {".repeat(100_000);
+        assert!(parse(&src).is_err());
     }
 }

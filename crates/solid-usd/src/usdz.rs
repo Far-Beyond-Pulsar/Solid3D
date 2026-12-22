@@ -9,13 +9,34 @@
 use crate::document::UsdDoc;
 use solid_rs::SolidError;
 use std::collections::HashMap;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Read, Seek};
+
+/// Most bytes an archive may inflate to.
+const MAX_INFLATED_BYTES: u64 = 4 << 30;
+
+/// Reads one entry, taking its size from what is left of the archive's limit.
+fn inflate(entry: impl Read, left: &mut u64) -> Result<Vec<u8>, SolidError> {
+    let mut bytes = Vec::new();
+    entry
+        .take(*left + 1)
+        .read_to_end(&mut bytes)
+        .map_err(SolidError::Io)?;
+    *left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
+        SolidError::parse(format!(
+            "USDZ: inflates past the {} GiB limit",
+            MAX_INFLATED_BYTES >> 30
+        ))
+    })?;
+    Ok(bytes)
+}
 
 /// A parsed USDZ container: the root layer plus the embedded asset files
 /// (textures etc.) that the layer references.
 pub struct UsdzFile {
     /// The parsed root layer document.
     pub doc: UsdDoc,
+    /// The root layer's folder inside the archive.
+    pub root_dir: Vec<String>,
     /// Asset bytes keyed by their normalized path inside the archive
     /// (`(mime_type, data)`).
     pub assets: HashMap<String, (String, Vec<u8>)>,
@@ -45,21 +66,24 @@ pub fn read<R: Read + Seek>(reader: R) -> Result<UsdzFile, SolidError> {
         root.ok_or_else(|| SolidError::parse("USDZ: no USD layer found in archive"))?
     };
 
+    let mut left = MAX_INFLATED_BYTES;
+
     // Read the root layer, then drop the borrow before scanning the rest.
-    let (name, buf) = {
+    let (root_name, name, buf) = {
         let mut entry = archive
             .by_index(root_index)
             .map_err(|e| SolidError::parse(format!("USDZ: cannot open root entry: {e}")))?;
-        let name = entry
+        let root_name = entry
             .name()
             .map_err(|e| SolidError::parse(format!("USDZ: invalid root entry name: {e}")))?
-            .to_ascii_lowercase();
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).map_err(SolidError::Io)?;
-        (name, buf)
+            .to_string();
+        let name = root_name.to_ascii_lowercase();
+        let buf = inflate(&mut entry, &mut left)?;
+        (root_name, name, buf)
     };
 
-    let doc = if name.ends_with(".usda") || name.ends_with(".usd") {
+    // A `.usd` entry may hold either encoding.
+    let doc = if !buf.starts_with(b"PXR-USDC") && !name.ends_with(".usdc") {
         let src = std::str::from_utf8(&buf)
             .map_err(|_| SolidError::parse("USDZ root layer is not valid UTF-8"))?;
         crate::parser::parse(src)?
@@ -84,12 +108,24 @@ pub fn read<R: Read + Seek>(reader: R) -> Result<UsdzFile, SolidError> {
         if raw_name.ends_with('/') {
             continue; // directory entry
         }
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes).map_err(SolidError::Io)?;
-        assets.insert(normalize_asset_path(&raw_name), (mime_from_path(&raw_name), bytes));
+        let bytes = inflate(&mut f, &mut left)?;
+        assets.insert(
+            normalize_asset_path(&raw_name),
+            (mime_from_path(&raw_name), bytes),
+        );
     }
 
-    Ok(UsdzFile { doc, assets })
+    let mut root_dir: Vec<String> = normalize_asset_path(&root_name)
+        .split('/')
+        .map(str::to_string)
+        .collect();
+    root_dir.pop();
+
+    Ok(UsdzFile {
+        doc,
+        root_dir,
+        assets,
+    })
 }
 
 /// Normalize a USD asset path so it matches the corresponding ZIP entry name

@@ -201,6 +201,14 @@ fn format_value(v: &UsdValue) -> String {
             let items: Vec<String> = arr.iter().map(|s| format!("\"{s}\"")).collect();
             format!("[{}]", items.join(", "))
         }
+        UsdValue::Vec4fArray(arr) => {
+            let items: Vec<String> = arr
+                .iter()
+                .map(|v| format_value(&UsdValue::Vec4f(*v)))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        UsdValue::Blocked => "None".into(),
     }
 }
 
