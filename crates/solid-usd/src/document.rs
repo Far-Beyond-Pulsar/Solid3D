@@ -37,6 +37,10 @@ pub enum UsdValue {
     TokenArray(Vec<String>),
     /// `string[]`
     StringArray(Vec<String>),
+    /// `quatf[]` (stored `x, y, z, w`) and `float4[]`
+    Vec4fArray(Vec<[f64; 4]>),
+    /// `None`: the value is blocked, hiding weaker opinions.
+    Blocked,
 }
 
 // ── Attribute / relationship ─────────────────────────────────────────────────
@@ -75,8 +79,61 @@ impl Attribute {
 pub struct Relationship {
     /// Relationship name (e.g. `"material:binding"`).
     pub name: String,
-    /// Target SdfPath (e.g. `"/World/Mat0"`).
+    /// First target SdfPath (e.g. `"/World/Mat0"`).
     pub target: Option<String>,
+    /// Every target, in order (e.g. a point instancer's `prototypes`).
+    pub targets: Vec<String>,
+}
+
+impl Relationship {
+    pub fn new(name: impl Into<String>, targets: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            target: targets.first().cloned(),
+            targets,
+        }
+    }
+}
+
+// ── Composition arcs ─────────────────────────────────────────────────────────
+
+/// One `references` or `payload` item.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reference {
+    /// Asset path as authored; empty means this layer.
+    pub asset: String,
+    /// Target prim; empty means the target layer's `defaultPrim`.
+    pub prim_path: String,
+}
+
+/// A USD list edit: an explicit list, or edits applied to weaker opinions.
+#[derive(Debug, Clone, Default)]
+pub struct ListOp<T> {
+    pub explicit: Option<Vec<T>>,
+    pub prepended: Vec<T>,
+    pub appended: Vec<T>,
+    pub deleted: Vec<T>,
+}
+
+impl<T: Clone + PartialEq> ListOp<T> {
+    pub fn is_empty(&self) -> bool {
+        self.explicit.is_none()
+            && self.prepended.is_empty()
+            && self.appended.is_empty()
+            && self.deleted.is_empty()
+    }
+}
+
+/// Prim metadata that decides how a prim is composed.
+#[derive(Debug, Clone, Default)]
+pub struct Composition {
+    pub references: ListOp<Reference>,
+    pub payloads: ListOp<Reference>,
+    pub inherits: ListOp<String>,
+    pub active: Option<bool>,
+    pub instanceable: Option<bool>,
+    /// Arcs present in the source that the loader does not compose.
+    pub unsupported: Vec<String>,
 }
 
 // ── Prim ─────────────────────────────────────────────────────────────────────
@@ -118,6 +175,8 @@ pub struct Prim {
     pub relationships: Vec<Relationship>,
     /// Child prims (nested inside `{}`).
     pub children: Vec<Prim>,
+    /// References, payloads and other composition metadata.
+    pub composition: Composition,
 }
 
 impl Prim {
@@ -133,6 +192,7 @@ impl Prim {
             attributes: Vec::new(),
             relationships: Vec::new(),
             children: Vec::new(),
+            composition: Composition::default(),
         }
     }
 
@@ -169,6 +229,8 @@ pub struct StageMeta {
     pub default_prim: Option<String>,
     /// `doc` — human-readable documentation string.
     pub doc: Option<String>,
+    /// `subLayers`, strongest first.
+    pub sub_layers: Vec<String>,
     /// Any other metadata key-value pairs not explicitly decoded.
     pub extra: HashMap<String, String>,
 }

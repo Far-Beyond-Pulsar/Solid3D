@@ -1,7 +1,7 @@
 //! USDC (USD binary Crate) decoder.
 //!
-//! Implements enough of the OpenUSD Crate format to reconstruct geometry,
-//! materials, and scene hierarchy from files exported by DCC tools.
+//! Reads crate versions 0.4 and later into a [`UsdDoc`]. The file is untrusted:
+//! every offset, index and count is checked, and decompressed data is bounded.
 //!
 //! ## Format overview
 //!
@@ -14,17 +14,31 @@
 //! Sections: TOKENS · STRINGS · FIELDS · FIELDSETS · PATHS · SPECS
 
 use solid_rs::SolidError;
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
 
-use crate::document::{Attribute, Prim, Relationship, Specifier, StageMeta, UsdDoc, UsdValue};
+use crate::document::{
+    Attribute, ListOp, Prim, Reference, Relationship, Specifier, UsdDoc, UsdValue,
+};
 
 // ── Magic / bootstrap ─────────────────────────────────────────────────────────
 
 const MAGIC: &[u8; 8] = b"PXR-USDC";
 const BOOTSTRAP_SIZE: usize = 88;
-// toc offset is at byte 16 of the bootstrap (after magic[8] + version[8])
-const TOC_OFFSET_POS: usize = 16;
+
+// ── Limits ────────────────────────────────────────────────────────────────────
+
+/// Decompressed bytes one file may expand to, over all of its sections, arrays
+/// and copies of its strings.
+const MAX_DECODED_BYTES: u64 = 4 << 30;
+/// Deepest prim nesting.
+const MAX_PRIM_DEPTH: usize = 128;
+/// Longest scene path.
+const MAX_PATH_BYTES: usize = 8192;
+/// LZ4 cannot expand a block by more than this.
+const MAX_LZ4_RATIO: u64 = 255;
+/// Arrays shorter than this are stored uncompressed even when flagged.
+const MIN_COMPRESSED_ARRAY: usize = 16;
 
 // ── ValueRep bit layout ───────────────────────────────────────────────────────
 
@@ -32,32 +46,33 @@ const VR_IS_ARRAY: u64 = 1 << 63;
 const VR_IS_INLINED: u64 = 1 << 62;
 const VR_IS_COMPRESSED: u64 = 1 << 61;
 const VR_TYPE_SHIFT: u32 = 48;
-const VR_TYPE_MASK: u64 = 0xFF;
 const VR_PAYLOAD_MASK: u64 = (1u64 << 48) - 1;
 
-// ── USD value type codes ──────────────────────────────────────────────────────
+// ── Value type codes ──────────────────────────────────────────────────────────
 
 const TY_BOOL: u8 = 1;
+const TY_UCHAR: u8 = 2;
 const TY_INT: u8 = 3;
 const TY_UINT: u8 = 4;
+const TY_INT64: u8 = 5;
+const TY_UINT64: u8 = 6;
 const TY_HALF: u8 = 7;
 const TY_FLOAT: u8 = 8;
 const TY_DOUBLE: u8 = 9;
-const TY_STRING: u8 = 11;
-const TY_TOKEN: u8 = 12;
-const TY_ASSET: u8 = 13;
-const TY_MATRIX4D: u8 = 16;
-const TY_QUATF: u8 = 18;
-const TY_VEC2F: u8 = 21;
-const TY_VEC3F: u8 = 25;
-const TY_VEC4F: u8 = 29;
-const TY_VEC3I: u8 = 27;
-const TY_VEC2D: u8 = 20;
-const TY_VEC3D: u8 = 24;
-const TY_SPECIFIER: u8 = 39;
-const TY_VARIABILITY: u8 = 41;
-const TY_TIMESAMPLES: u8 = 43;
-const TY_DICT: u8 = 32;
+const TY_STRING: u8 = 10;
+const TY_TOKEN: u8 = 11;
+const TY_ASSET: u8 = 12;
+const TY_MATRIX4D: u8 = 15;
+const TY_TOKEN_LIST_OP: u8 = 32;
+const TY_PATH_LIST_OP: u8 = 34;
+const TY_REFERENCE_LIST_OP: u8 = 35;
+const TY_PATH_VECTOR: u8 = 40;
+const TY_TOKEN_VECTOR: u8 = 41;
+const TY_TIME_SAMPLES: u8 = 46;
+const TY_PAYLOAD: u8 = 47;
+const TY_STRING_VECTOR: u8 = 50;
+const TY_VALUE_BLOCK: u8 = 51;
+const TY_PAYLOAD_LIST_OP: u8 = 55;
 
 // ── Spec types ────────────────────────────────────────────────────────────────
 
@@ -66,1227 +81,1340 @@ const SPEC_PRIM: u32 = 6;
 const SPEC_PSEUDO_ROOT: u32 = 7;
 const SPEC_RELATIONSHIP: u32 = 8;
 
-// ── Public entry ─────────────────────────────────────────────────────────────
+fn err(msg: impl std::fmt::Display) -> SolidError {
+    SolidError::parse(format!("USDC: {msg}"))
+}
+
+// ── Cursor ────────────────────────────────────────────────────────────────────
+
+struct Cur<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self { data, pos }
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], SolidError> {
+        let s = self
+            .pos
+            .checked_add(n)
+            .and_then(|end| self.data.get(self.pos..end))
+            .ok_or_else(|| err(format!("unexpected end of file at {} + {n}", self.pos)))?;
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], SolidError> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.bytes(N)?);
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, SolidError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, SolidError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, SolidError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn i64(&mut self) -> Result<i64, SolidError> {
+        Ok(i64::from_le_bytes(self.array()?))
+    }
+
+    /// A count of items each at least `item` bytes long in the rest of the file.
+    fn count(&mut self, item: usize) -> Result<usize, SolidError> {
+        let n = self.u64()?;
+        let left = self.data.len().saturating_sub(self.pos) as u64;
+        if n > left / item.max(1) as u64 {
+            return Err(err(format!("count {n} exceeds the file")));
+        }
+        Ok(n as usize)
+    }
+
+    /// A `uint64` size followed by that many bytes.
+    fn sized(&mut self) -> Result<&'a [u8], SolidError> {
+        let n = self.count(1)?;
+        self.bytes(n)
+    }
+}
+
+// ── Compression ───────────────────────────────────────────────────────────────
+
+/// TfFastCompression: a chunk-count byte; 0 means one LZ4 block follows,
+/// otherwise that many chunks follow, each an `i32` size and an LZ4 block.
+/// Returns at most `max` bytes.
+pub(crate) fn tf_fast_decompress(src: &[u8], max: usize) -> Result<Vec<u8>, SolidError> {
+    // Refuse a claim no input of this size could produce, before allocating.
+    can_expand_to(src, max)?;
+    decompress_blocks(src, max)
+}
+
+fn can_expand_to(src: &[u8], size: usize) -> Result<(), SolidError> {
+    if size as u64 > (src.len() as u64).saturating_mul(MAX_LZ4_RATIO) + 64 {
+        return Err(err(format!(
+            "{} bytes cannot decompress to {size}",
+            src.len()
+        )));
+    }
+    Ok(())
+}
+
+fn decompress_blocks(src: &[u8], max: usize) -> Result<Vec<u8>, SolidError> {
+    let mut cur = Cur::new(src, 0);
+    let chunks = cur.u8()?;
+    let lz4 = |block: &[u8], room: usize| {
+        lz4_flex::block::decompress(block, room).map_err(|e| err(format!("lz4: {e}")))
+    };
+    if chunks == 0 {
+        return lz4(&src[1..], max);
+    }
+    let mut out = Vec::new();
+    for _ in 0..chunks {
+        let size = cur.u32()? as usize;
+        let block = cur.bytes(size)?;
+        let part = lz4(block, max - out.len())?;
+        out.extend_from_slice(&part);
+    }
+    Ok(out)
+}
+
+/// Usd_IntegerCompression: each value is a delta from the one before, coded as
+/// "the common delta" or as 1/4, 1/2 or all of the value's width.
+fn decompress_ints(src: &[u8], count: usize, wide: bool) -> Result<Vec<i64>, SolidError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let width = if wide { 8 } else { 4 };
+    let codes_len = count.div_ceil(4);
+    let max = width + codes_len + count * width;
+    // The codes are always there; the deltas may all be the common one, so
+    // `max` can be far more than the input expands to.
+    can_expand_to(src, codes_len)?;
+    let buf = decompress_blocks(src, max)?;
+    let mut cur = Cur::new(&buf, 0);
+    let common = if wide {
+        cur.i64()?
+    } else {
+        i64::from(cur.u32()? as i32)
+    };
+    let codes = cur.bytes(codes_len)?;
+    let small = width / 4;
+    let mut prev = 0i64;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let code = (codes[i / 4] >> ((i % 4) * 2)) & 3;
+        let delta = if code == 0 {
+            common
+        } else {
+            let n = small << (code - 1);
+            let bytes = cur.bytes(n)?;
+            // Sign-extend the little-endian delta.
+            let mut le = [if bytes[n - 1] & 0x80 != 0 { 0xff } else { 0 }; 8];
+            le[..n].copy_from_slice(bytes);
+            i64::from_le_bytes(le)
+        };
+        prev = prev.wrapping_add(delta);
+        if !wide {
+            prev = i64::from(prev as i32);
+        }
+        out.push(prev);
+    }
+    Ok(out)
+}
+
+// ── Vector types ──────────────────────────────────────────────────────────────
+
+/// Components and bytes per component of the fixed-size numeric types.
+fn shape(ty: u8) -> Option<(usize, usize)> {
+    Some(match ty {
+        TY_HALF => (1, 2),
+        TY_FLOAT => (1, 4),
+        TY_DOUBLE => (1, 8),
+        16 => (4, 8), // quatd
+        17 => (4, 4), // quatf
+        18 => (4, 2), // quath
+        19 => (2, 8),
+        20 => (2, 4),
+        21 => (2, 2),
+        23 => (3, 8),
+        24 => (3, 4),
+        25 => (3, 2),
+        27 => (4, 8),
+        28 => (4, 4),
+        29 => (4, 2),
+        _ => return None,
+    })
+}
+
+fn half_to_f64(h: u16) -> f64 {
+    let exp = i32::from((h >> 10) & 0x1F);
+    let mant = f64::from(h & 0x3FF);
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    match exp {
+        0 => sign * mant * 2f64.powi(-24),
+        31 if mant == 0.0 => sign * f64::INFINITY,
+        31 => f64::NAN,
+        _ => sign * (1.0 + mant / 1024.0) * 2f64.powi(exp - 15),
+    }
+}
+
+fn read_float(cur: &mut Cur, bytes: usize) -> Result<f64, SolidError> {
+    Ok(match bytes {
+        2 => half_to_f64(u16::from_le_bytes(cur.array()?)),
+        4 => f64::from(f32::from_le_bytes(cur.array()?)),
+        _ => f64::from_le_bytes(cur.array()?),
+    })
+}
+
+fn vector_value(width: usize, c: [f64; 4]) -> UsdValue {
+    match width {
+        2 => UsdValue::Vec2f([c[0], c[1]]),
+        3 => UsdValue::Vec3f([c[0], c[1], c[2]]),
+        _ => UsdValue::Vec4f(c),
+    }
+}
+
+// ── The crate ─────────────────────────────────────────────────────────────────
+
+/// What a value representation holds.
+enum Decoded {
+    Value(UsdValue),
+    Specifier(Specifier),
+    References(ListOp<Reference>),
+    Paths(ListOp<String>),
+    Tokens(Vec<String>),
+    /// A type the loader has no use for.
+    Other,
+}
+
+struct Crate<'a> {
+    data: &'a [u8],
+    version: (u8, u8),
+    tokens: Vec<String>,
+    strings: Vec<u32>,
+    paths: Vec<String>,
+    budget: Cell<u64>,
+}
+
+impl<'a> Crate<'a> {
+    fn charge(&self, bytes: u64) -> Result<(), SolidError> {
+        let left = self.budget.get().checked_sub(bytes).ok_or_else(|| {
+            err(format!(
+                "the file expands past the {} GiB limit",
+                MAX_DECODED_BYTES >> 30
+            ))
+        })?;
+        self.budget.set(left);
+        Ok(())
+    }
+
+    /// A copy of a string of the file, charged: one may be named many times.
+    fn copy(&self, s: &str) -> Result<String, SolidError> {
+        self.charge(s.len() as u64)?;
+        Ok(s.to_string())
+    }
+
+    fn token(&self, i: u64) -> Result<String, SolidError> {
+        let token = self
+            .tokens
+            .get(i as usize)
+            .ok_or_else(|| err(format!("token index {i} out of range")))?;
+        self.copy(token)
+    }
+
+    fn string(&self, i: u32) -> Result<String, SolidError> {
+        let token = self
+            .strings
+            .get(i as usize)
+            .ok_or_else(|| err(format!("string index {i} out of range")))?;
+        self.token(u64::from(*token))
+    }
+
+    fn path(&self, i: u32) -> Result<String, SolidError> {
+        let path = self
+            .paths
+            .get(i as usize)
+            .ok_or_else(|| err(format!("path index {i} out of range")))?;
+        self.copy(path)
+    }
+
+    /// A count-prefixed compressed integer array, as the sections use it.
+    fn section_ints(&mut self, cur: &mut Cur, count: usize) -> Result<Vec<i64>, SolidError> {
+        self.charge(count as u64 * 8)?;
+        let src = cur.sized()?;
+        decompress_ints(src, count, false)
+    }
+
+    // ── Sections ──────────────────────────────────────────────────────────
+
+    fn read_tokens(&mut self, start: usize) -> Result<(), SolidError> {
+        let mut cur = Cur::new(self.data, start);
+        let count = cur.u64()? as usize;
+        let size = cur.u64()?;
+        self.charge(size)?;
+        let raw = tf_fast_decompress(cur.sized()?, size as usize)?;
+        if count > raw.len() {
+            return Err(err("token count exceeds the token data"));
+        }
+        self.tokens = raw
+            .split(|&b| b == 0)
+            .take(count)
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        Ok(())
+    }
+
+    fn read_strings(&mut self, start: usize) -> Result<(), SolidError> {
+        let mut cur = Cur::new(self.data, start);
+        let count = cur.count(4)?;
+        self.strings = (0..count).map(|_| cur.u32()).collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    fn read_fields(&mut self, start: usize) -> Result<Vec<(u32, u64)>, SolidError> {
+        let mut cur = Cur::new(self.data, start);
+        let count = cur.u64()? as usize;
+        // Checked against the budget before `count` sizes anything.
+        self.charge((count as u64).saturating_mul(16))?;
+        let names = self.section_ints(&mut cur, count)?;
+        let reps = tf_fast_decompress(cur.sized()?, count * 8)?;
+        if reps.len() != count * 8 {
+            return Err(err("field values are truncated"));
+        }
+        Ok(names
+            .into_iter()
+            .zip(reps.chunks_exact(8))
+            .map(|(name, rep)| {
+                let mut le = [0; 8];
+                le.copy_from_slice(rep);
+                (name as u32, u64::from_le_bytes(le))
+            })
+            .collect())
+    }
+
+    fn read_fieldsets(&mut self, start: usize) -> Result<Vec<u32>, SolidError> {
+        let mut cur = Cur::new(self.data, start);
+        let count = cur.u64()? as usize;
+        self.charge((count as u64).saturating_mul(4))?;
+        let ints = self.section_ints(&mut cur, count)?;
+        Ok(ints.into_iter().map(|v| v as u32).collect())
+    }
+
+    fn read_paths(&mut self, start: usize) -> Result<(), SolidError> {
+        let mut cur = Cur::new(self.data, start);
+        let total = cur.u64()? as usize;
+        let encoded = cur.u64()? as usize;
+        // Every path costs at least two bits of compressed data.
+        if total > self.data.len().saturating_mul(1024) || encoded > total {
+            return Err(err("path count exceeds the file"));
+        }
+        self.charge((total as u64).saturating_mul(64))?;
+        let path_indexes = self.section_ints(&mut cur, encoded)?;
+        let elements = self.section_ints(&mut cur, encoded)?;
+        let jumps = self.section_ints(&mut cur, encoded)?;
+
+        self.paths = vec![String::new(); total];
+        let mut seen = vec![false; encoded];
+        // (first index of a sibling run, its parent path)
+        let mut pending: Vec<(usize, String)> = vec![(0, String::new())];
+        while let Some((mut i, mut parent)) = pending.pop() {
+            while i < encoded {
+                if std::mem::replace(&mut seen[i], true) {
+                    return Err(err("path tree loops"));
+                }
+                let this = i;
+                i += 1;
+                let path = if parent.is_empty() {
+                    "/".to_string()
+                } else {
+                    let element = elements[this];
+                    let name = self.token(element.unsigned_abs())?;
+                    if element < 0 {
+                        format!("{parent}.{name}")
+                    } else if name.starts_with('{') {
+                        format!("{parent}{name}")
+                    } else if parent == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{parent}/{name}")
+                    }
+                };
+                if path.len() > MAX_PATH_BYTES {
+                    return Err(err("path is too long"));
+                }
+                self.charge(path.len() as u64)?;
+                let slot = usize::try_from(path_indexes[this])
+                    .ok()
+                    .filter(|&s| s < total)
+                    .ok_or_else(|| err("path index out of range"))?;
+                self.paths[slot].clone_from(&path);
+                let jump = jumps[this];
+                if jump > 0 || jump == -1 {
+                    // Has a child; a positive jump also has a later sibling.
+                    if jump > 0 {
+                        let sibling = this.saturating_add(jump as usize);
+                        pending.push((sibling, parent.clone()));
+                    }
+                    parent = path;
+                } else if jump != 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ── Values ────────────────────────────────────────────────────────────
+
+    fn decode(&mut self, rep: u64) -> Result<Decoded, SolidError> {
+        let ty = ((rep >> VR_TYPE_SHIFT) & 0xFF) as u8;
+        let inline = rep & VR_IS_INLINED != 0;
+        let payload = rep & VR_PAYLOAD_MASK;
+        if rep & VR_IS_ARRAY != 0 {
+            return self.decode_array(ty, payload as usize, rep & VR_IS_COMPRESSED != 0);
+        }
+        let mut cur = Cur::new(self.data, payload as usize);
+        let value = match ty {
+            TY_BOOL => UsdValue::Bool(payload & 1 != 0),
+            TY_UCHAR | TY_UINT => UsdValue::Int(i64::from(payload as u32)),
+            TY_INT => UsdValue::Int(i64::from(payload as u32 as i32)),
+            TY_INT64 | TY_UINT64 => UsdValue::Int(if inline {
+                i64::from(payload as u32 as i32)
+            } else {
+                cur.i64()?
+            }),
+            TY_HALF => UsdValue::Float(half_to_f64(payload as u16)),
+            TY_FLOAT => UsdValue::Float(f64::from(f32::from_bits(payload as u32))),
+            TY_DOUBLE => UsdValue::Float(if inline {
+                f64::from(f32::from_bits(payload as u32))
+            } else {
+                f64::from_bits(cur.u64()?)
+            }),
+            TY_STRING => UsdValue::String(self.string(payload as u32)?),
+            TY_TOKEN => UsdValue::Token(self.token(payload)?),
+            TY_ASSET => UsdValue::Asset(self.token(payload)?),
+            TY_MATRIX4D => {
+                let mut m = [[0.0; 4]; 4];
+                for (r, row) in m.iter_mut().enumerate() {
+                    for (c, v) in row.iter_mut().enumerate() {
+                        // Inlined matrices are diagonal, one int8 per element.
+                        *v = if !inline {
+                            read_float(&mut cur, 8)?
+                        } else if r == c {
+                            f64::from((payload >> (8 * r)) as u8 as i8)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                UsdValue::Matrix4d(m)
+            }
+            TY_TOKEN_LIST_OP => {
+                let list = self.list_op(&mut cur, |c, cur| {
+                    let i = cur.u32()?;
+                    c.token(u64::from(i))
+                })?;
+                return Ok(Decoded::Tokens(list.explicit.unwrap_or(list.prepended)));
+            }
+            TY_PATH_LIST_OP => {
+                let list = self.list_op(&mut cur, |c, cur| {
+                    let i = cur.u32()?;
+                    c.path(i)
+                })?;
+                return Ok(Decoded::Paths(list));
+            }
+            TY_REFERENCE_LIST_OP => {
+                let list = self.list_op(&mut cur, |c, cur| {
+                    let reference = c.reference(cur)?;
+                    // Layer offset (two doubles), then custom data.
+                    cur.bytes(16)?;
+                    skip_dictionary(cur)?;
+                    Ok(reference)
+                })?;
+                return Ok(Decoded::References(list));
+            }
+            TY_PAYLOAD_LIST_OP => {
+                let offsets = self.version >= (0, 8);
+                let list = self.list_op(&mut cur, |c, cur| {
+                    let reference = c.reference(cur)?;
+                    if offsets {
+                        cur.bytes(16)?;
+                    }
+                    Ok(reference)
+                })?;
+                return Ok(Decoded::References(list));
+            }
+            TY_PAYLOAD => {
+                let reference = self.reference(&mut cur)?;
+                let explicit = if reference == Reference::default() {
+                    Vec::new()
+                } else {
+                    vec![reference]
+                };
+                return Ok(Decoded::References(ListOp {
+                    explicit: Some(explicit),
+                    ..ListOp::default()
+                }));
+            }
+            TY_PATH_VECTOR => {
+                let n = cur.count(4)?;
+                let paths = (0..n)
+                    .map(|_| {
+                        let i = cur.u32()?;
+                        self.path(i)
+                    })
+                    .collect::<Result<_, _>>()?;
+                return Ok(Decoded::Tokens(paths));
+            }
+            TY_TOKEN_VECTOR | TY_STRING_VECTOR => {
+                let n = cur.count(4)?;
+                self.charge(n as u64 * 32)?;
+                let items = (0..n)
+                    .map(|_| {
+                        let i = cur.u32()?;
+                        if ty == TY_STRING_VECTOR {
+                            self.string(i)
+                        } else {
+                            self.token(u64::from(i))
+                        }
+                    })
+                    .collect::<Result<_, _>>()?;
+                return Ok(Decoded::Tokens(items));
+            }
+            42 => {
+                return Ok(Decoded::Specifier(match payload {
+                    1 => Specifier::Over,
+                    2 => Specifier::Class,
+                    _ => Specifier::Def,
+                }))
+            }
+            44 => UsdValue::Int(payload as i64), // variability
+            TY_VALUE_BLOCK => UsdValue::Blocked,
+            _ => match shape(ty) {
+                Some((width, bytes)) => {
+                    let mut c = [0.0; 4];
+                    for (i, v) in c.iter_mut().take(width).enumerate() {
+                        // Small integral vectors are inlined as int8s.
+                        *v = if inline {
+                            f64::from((payload >> (8 * i)) as u8 as i8)
+                        } else {
+                            read_float(&mut cur, bytes)?
+                        };
+                    }
+                    vector_value(width, c)
+                }
+                None => return Ok(Decoded::Other),
+            },
+        };
+        Ok(Decoded::Value(value))
+    }
+
+    fn reference(&self, cur: &mut Cur) -> Result<Reference, SolidError> {
+        let asset = self.string(cur.u32()?)?;
+        let mut prim_path = self.path(cur.u32()?)?;
+        if prim_path == "/" {
+            prim_path.clear();
+        }
+        Ok(Reference { asset, prim_path })
+    }
+
+    fn list_op<T>(
+        &mut self,
+        cur: &mut Cur<'a>,
+        mut item: impl FnMut(&Self, &mut Cur<'a>) -> Result<T, SolidError>,
+    ) -> Result<ListOp<T>, SolidError> {
+        let header = cur.u8()?;
+        let mut list = ListOp {
+            explicit: (header & 1 != 0).then(Vec::new),
+            prepended: Vec::new(),
+            appended: Vec::new(),
+            deleted: Vec::new(),
+        };
+        // Stored in this order: explicit, added, prepended, appended, deleted,
+        // ordered.
+        for bit in [2u8, 4, 32, 64, 8, 16] {
+            if header & bit == 0 {
+                continue;
+            }
+            let n = cur.count(4)?;
+            self.charge(n as u64 * 64)?;
+            let items = (0..n)
+                .map(|_| item(self, cur))
+                .collect::<Result<Vec<_>, _>>()?;
+            match bit {
+                2 => list.explicit = Some(items),
+                4 | 64 => list.appended.extend(items),
+                32 => list.prepended = items,
+                8 => list.deleted = items,
+                _ => {}
+            }
+        }
+        Ok(list)
+    }
+
+    fn decode_array(
+        &mut self,
+        ty: u8,
+        offset: usize,
+        compressed: bool,
+    ) -> Result<Decoded, SolidError> {
+        let mut cur = Cur::new(self.data, offset);
+        // Offset 0 is the empty array.
+        let count = if offset == 0 {
+            0
+        } else if self.version < (0, 7) {
+            if self.version < (0, 5) {
+                cur.u32()?; // array rank, always 1
+            }
+            u64::from(cur.u32()?)
+        } else {
+            cur.u64()?
+        };
+        // Each element costs at least two bits of the file, even compressed.
+        if count > (self.data.len() as u64).saturating_mul(4 * MAX_LZ4_RATIO) {
+            return Err(err(format!("array of {count} exceeds the file")));
+        }
+        let count = count as usize;
+        let element = match ty {
+            TY_BOOL | TY_UCHAR => 1,
+            TY_INT | TY_UINT => 8,
+            TY_INT64 | TY_UINT64 => 8,
+            TY_STRING | TY_TOKEN | TY_ASSET => 64,
+            _ => match shape(ty) {
+                Some((width, _)) => width * 8,
+                None => return Ok(Decoded::Other),
+            },
+        };
+        self.charge((count as u64).saturating_mul(element as u64))?;
+        let compressed = compressed && count >= MIN_COMPRESSED_ARRAY;
+        // An uncompressed array has to fit in the file.
+        let fits = |cur: &Cur, item: usize| {
+            if count > (cur.data.len() - cur.pos.min(cur.data.len())) / item {
+                Err(err(format!("array of {count} exceeds the file")))
+            } else {
+                Ok(())
+            }
+        };
+        let value = match ty {
+            TY_BOOL | TY_UCHAR => {
+                fits(&cur, 1)?;
+                UsdValue::IntArray(cur.bytes(count)?.iter().map(|&b| i64::from(b)).collect())
+            }
+            TY_INT | TY_UINT | TY_INT64 | TY_UINT64 => {
+                let wide = matches!(ty, TY_INT64 | TY_UINT64);
+                UsdValue::IntArray(if compressed {
+                    decompress_ints(cur.sized()?, count, wide)?
+                } else {
+                    fits(&cur, if wide { 8 } else { 4 })?;
+                    (0..count)
+                        .map(|_| {
+                            Ok(if wide {
+                                cur.i64()?
+                            } else {
+                                i64::from(cur.u32()? as i32)
+                            })
+                        })
+                        .collect::<Result<_, SolidError>>()?
+                })
+            }
+            TY_STRING | TY_TOKEN | TY_ASSET => {
+                fits(&cur, 4)?;
+                let items = (0..count)
+                    .map(|_| {
+                        let i = cur.u32()?;
+                        if ty == TY_STRING {
+                            self.string(i)
+                        } else {
+                            self.token(u64::from(i))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if ty == TY_STRING {
+                    UsdValue::StringArray(items)
+                } else {
+                    UsdValue::TokenArray(items)
+                }
+            }
+            _ => {
+                let Some((width, bytes)) = shape(ty) else {
+                    return Ok(Decoded::Other);
+                };
+                if compressed {
+                    if width != 1 {
+                        return Err(err("compressed vector array"));
+                    }
+                    UsdValue::FloatArray(self.compressed_floats(&mut cur, count, bytes)?)
+                } else {
+                    fits(&cur, width * bytes)?;
+                    match width {
+                        1 => UsdValue::FloatArray(
+                            (0..count)
+                                .map(|_| read_float(&mut cur, bytes))
+                                .collect::<Result<_, _>>()?,
+                        ),
+                        2 => UsdValue::Vec2fArray(read_tuples(&mut cur, count, bytes)?),
+                        3 => UsdValue::Vec3fArray(read_tuples(&mut cur, count, bytes)?),
+                        _ => UsdValue::Vec4fArray(read_tuples(&mut cur, count, bytes)?),
+                    }
+                }
+            }
+        };
+        Ok(Decoded::Value(value))
+    }
+
+    /// Scalar float arrays are stored as integers, or as indexes into a table.
+    fn compressed_floats(
+        &mut self,
+        cur: &mut Cur<'a>,
+        count: usize,
+        bytes: usize,
+    ) -> Result<Vec<f64>, SolidError> {
+        match cur.u8()? {
+            b'i' => Ok(decompress_ints(cur.sized()?, count, false)?
+                .into_iter()
+                .map(|v| v as f64)
+                .collect()),
+            b't' => {
+                let n = cur.u32()? as usize;
+                if n > (self.data.len() - cur.pos) / bytes {
+                    return Err(err("lookup table exceeds the file"));
+                }
+                let table = (0..n)
+                    .map(|_| read_float(cur, bytes))
+                    .collect::<Result<Vec<_>, _>>()?;
+                decompress_ints(cur.sized()?, count, false)?
+                    .into_iter()
+                    .map(|i| {
+                        table
+                            .get(i as usize)
+                            .copied()
+                            .ok_or_else(|| err("lookup index out of range"))
+                    })
+                    .collect()
+            }
+            code => Err(err(format!("unknown float compression {code}"))),
+        }
+    }
+
+    /// The first sample of a `timeSamples` value.
+    fn first_sample(&mut self, rep: u64) -> Result<Option<UsdValue>, SolidError> {
+        if (rep >> VR_TYPE_SHIFT) & 0xFF != u64::from(TY_TIME_SAMPLES) {
+            return Ok(None);
+        }
+        // Two relative offsets lead to the times, then to the values.
+        let start = (rep & VR_PAYLOAD_MASK) as usize;
+        let relative = |at: usize| -> Result<usize, SolidError> {
+            let offset = Cur::new(self.data, at).i64()?;
+            (at as i64)
+                .checked_add(offset)
+                .and_then(|p| usize::try_from(p).ok())
+                .ok_or_else(|| err("bad time sample offset"))
+        };
+        let times = relative(start)?;
+        let second = times.saturating_add(8);
+        let values = relative(second)?;
+        let mut cur = Cur::new(self.data, values);
+        if cur.u64()? == 0 {
+            return Ok(None);
+        }
+        let first = cur.u64()?;
+        // A sample cannot itself be time-sampled.
+        Ok(match self.decode(first)? {
+            Decoded::Value(v) => Some(v),
+            _ => None,
+        })
+    }
+}
+
+fn read_tuples<const N: usize>(
+    cur: &mut Cur,
+    count: usize,
+    bytes: usize,
+) -> Result<Vec<[f64; N]>, SolidError> {
+    (0..count)
+        .map(|_| {
+            let mut out = [0.0; N];
+            for v in &mut out {
+                *v = read_float(cur, bytes)?;
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// Skips a `VtDictionary`: pairs of a string index and a value written as a
+/// relative offset to its representation.
+fn skip_dictionary(cur: &mut Cur) -> Result<(), SolidError> {
+    let n = cur.count(12)?;
+    for _ in 0..n {
+        cur.u32()?;
+        let at = cur.pos;
+        let offset = cur.i64()?;
+        let next = usize::try_from((at as i64).saturating_add(offset).saturating_add(8))
+            .ok()
+            .filter(|&p| p > at && p <= cur.data.len())
+            .ok_or_else(|| err("bad dictionary offset"))?;
+        cur.pos = next;
+    }
+    Ok(())
+}
+
+// ── Document ──────────────────────────────────────────────────────────────────
+
+/// Attributes that are never read; decoding them would only cost memory.
+fn is_unused(name: &str) -> bool {
+    name.starts_with("skel:") || name.starts_with("primvars:skel:")
+}
+
+/// A prim and the order its children are listed in.
+struct Built {
+    prim: Prim,
+    children: Vec<String>,
+    order: Vec<String>,
+}
 
 /// Parse a USDC binary buffer and return a [`UsdDoc`].
 pub fn read(data: &[u8]) -> Result<UsdDoc, SolidError> {
     if data.len() < BOOTSTRAP_SIZE {
-        return Err(SolidError::parse("USDC: file too short for bootstrap"));
+        return Err(err("file too short for bootstrap"));
     }
     if &data[..8] != MAGIC {
-        return Err(SolidError::parse("USDC: invalid magic"));
+        return Err(err("invalid magic"));
     }
+    let version = (data[9], data[10]);
+    if data[8] != 0 || version.0 < 4 {
+        return Err(SolidError::unsupported(format!(
+            "USDC crate version {}.{}.{}",
+            data[8], data[9], data[10]
+        )));
+    }
+    let version = (data[8], version.0);
 
-    let toc_offset =
-        u64::from_le_bytes(data[TOC_OFFSET_POS..TOC_OFFSET_POS + 8].try_into().unwrap()) as usize;
-    let sections = read_toc(data, toc_offset)?;
-
-    let tokens = read_tokens_section(data, section_slice(data, &sections, "TOKENS")?)?;
-    let strings = read_strings_section(data, section_slice(data, &sections, "STRINGS")?, &tokens)?;
-    let fields = read_fields_section(data, section_slice(data, &sections, "FIELDS")?)?;
-    let fieldsets = read_fieldsets_section(section_slice(data, &sections, "FIELDSETS")?)?;
-    let paths = read_paths_section(section_slice(data, &sections, "PATHS")?, &tokens)?;
-    let specs = read_specs_section(section_slice(data, &sections, "SPECS")?)?;
-
-    build_doc(data, &paths, &specs, &fields, &fieldsets, &tokens, &strings)
-}
-
-// ── TOC ───────────────────────────────────────────────────────────────────────
-
-fn read_toc(data: &[u8], offset: usize) -> Result<HashMap<String, (usize, usize)>, SolidError> {
-    let mut pos = offset;
-    let count = ru64(data, &mut pos)? as usize;
-    let mut map = HashMap::new();
+    let toc = Cur::new(data, 16).u64()?;
+    let mut cur = Cur::new(
+        data,
+        usize::try_from(toc).map_err(|_| err("bad TOC offset"))?,
+    );
+    let count = cur.count(32)?;
+    let mut sections = HashMap::new();
     for _ in 0..count {
-        let name_bytes = rbytes(data, &mut pos, 16)?;
-        let null = name_bytes.iter().position(|&b| b == 0).unwrap_or(16);
-        let name = String::from_utf8_lossy(&name_bytes[..null]).into_owned();
-        let start = ri64(data, &mut pos)? as usize;
-        let size = ri64(data, &mut pos)? as usize;
-        map.insert(name, (start, size));
+        let name = cur.bytes(16)?;
+        let name = name.split(|&b| b == 0).next().unwrap_or_default();
+        let start = cur.u64()? as usize;
+        let size = cur.u64()? as usize;
+        if start.checked_add(size).is_none_or(|end| end > data.len()) {
+            return Err(err("section out of bounds"));
+        }
+        sections.insert(String::from_utf8_lossy(name).into_owned(), start);
     }
-    Ok(map)
-}
-
-fn section_slice<'a>(
-    data: &'a [u8],
-    sections: &HashMap<String, (usize, usize)>,
-    name: &str,
-) -> Result<&'a [u8], SolidError> {
-    let &(start, size) = sections
-        .get(name)
-        .ok_or_else(|| SolidError::parse(format!("USDC: missing section {name}")))?;
-    data.get(start..start + size)
-        .ok_or_else(|| SolidError::parse(format!("USDC: section {name} out of bounds")))
-}
-
-// ── TOKENS section ────────────────────────────────────────────────────────────
-
-fn read_tokens_section(file: &[u8], sec: &[u8]) -> Result<Vec<String>, SolidError> {
-    let mut pos = 0;
-    let num_tokens = ru64(sec, &mut pos)? as usize;
-    let uncompressed_sz = ru64(sec, &mut pos)? as usize;
-    let compressed_sz = ru64(sec, &mut pos)? as usize;
-    let compressed = &sec[pos..pos + compressed_sz];
-    let _ = file;
-
-    let raw = lz4_decompress(compressed, uncompressed_sz)?;
-
-    let mut tokens = Vec::with_capacity(num_tokens);
-    let mut i = 0;
-    while tokens.len() < num_tokens && i < raw.len() {
-        let end = raw[i..]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(raw.len() - i);
-        tokens.push(String::from_utf8_lossy(&raw[i..i + end]).into_owned());
-        i += end + 1;
-    }
-    Ok(tokens)
-}
-
-// ── STRINGS section ───────────────────────────────────────────────────────────
-
-fn read_strings_section(
-    _file: &[u8],
-    sec: &[u8],
-    tokens: &[String],
-) -> Result<Vec<String>, SolidError> {
-    let mut pos = 0;
-    let num = ru64(sec, &mut pos)? as usize;
-    let mut strings = Vec::with_capacity(num);
-    for _ in 0..num {
-        let tok_idx = ru32(sec, &mut pos)? as usize;
-        strings.push(tokens.get(tok_idx).cloned().unwrap_or_default());
-    }
-    Ok(strings)
-}
-
-// ── FIELDS section ────────────────────────────────────────────────────────────
-
-/// Returns `Vec<(name_token_idx, value_rep_u64)>`
-fn read_fields_section(file: &[u8], sec: &[u8]) -> Result<Vec<(u32, u64)>, SolidError> {
-    let mut pos = 0usize;
-    let num = ru64(sec, &mut pos)? as usize;
-    if num == 0 {
-        return Ok(vec![]);
-    }
-
-    // name token indices — compressed uint32 array
-    let name_toks = read_compressed_u32(sec, &mut pos, num)?;
-
-    // value reps — compressed uint64 array (USD uses compression here too)
-    let value_reps = read_compressed_u64(sec, &mut pos, num)?;
-    let _ = file;
-
-    Ok(name_toks.into_iter().zip(value_reps).collect())
-}
-
-/// Read a count-prefixed, potentially lz4-compressed array of u64.
-///
-/// Wire format:
-/// - `compressedSize: u64`
-/// - `compressedSize` bytes of either raw or lz4-compressed data
-///
-/// If `compressedSize == count * 8` the data is raw; otherwise it is lz4.
-fn read_compressed_u64(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u64>, SolidError> {
-    if count == 0 {
-        return Ok(vec![]);
-    }
-    let uncompressed_size = count * 8;
-    let compressed_size = ru64(data, pos)? as usize;
-
-    let raw = if compressed_size == uncompressed_size {
-        let bytes = rbytes(data, pos, compressed_size)?;
-        bytes.to_vec()
-    } else {
-        let bytes = rbytes(data, pos, compressed_size)?;
-        lz4_decompress(bytes, uncompressed_size)?
+    let section = |name: &str| {
+        sections
+            .get(name)
+            .copied()
+            .ok_or_else(|| err(format!("missing section {name}")))
     };
 
-    Ok(raw
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    let mut file = Crate {
+        data,
+        version,
+        tokens: Vec::new(),
+        strings: Vec::new(),
+        paths: Vec::new(),
+        budget: Cell::new(MAX_DECODED_BYTES),
+    };
+    file.read_tokens(section("TOKENS")?)?;
+    file.read_strings(section("STRINGS")?)?;
+    let fields = file.read_fields(section("FIELDS")?)?;
+    let fieldsets = file.read_fieldsets(section("FIELDSETS")?)?;
+    file.read_paths(section("PATHS")?)?;
+
+    let mut cur = Cur::new(data, section("SPECS")?);
+    let count = cur.u64()? as usize;
+    file.charge((count as u64).saturating_mul(24))?;
+    let spec_paths = file.section_ints(&mut cur, count)?;
+    let spec_sets = file.section_ints(&mut cur, count)?;
+    let spec_types = file.section_ints(&mut cur, count)?;
+
+    build_doc(
+        &mut file,
+        &fields,
+        &fieldsets,
+        &spec_paths,
+        &spec_sets,
+        &spec_types,
+    )
 }
-
-// ── FIELDSETS section ─────────────────────────────────────────────────────────
-
-fn read_fieldsets_section(sec: &[u8]) -> Result<Vec<Vec<u32>>, SolidError> {
-    let mut pos = 0usize;
-    let num_ints = ru64(sec, &mut pos)? as usize;
-    if num_ints == 0 {
-        return Ok(vec![]);
-    }
-
-    let flat = read_compressed_u32(sec, &mut pos, num_ints)?;
-
-    let mut sets = Vec::new();
-    let mut current = Vec::new();
-    for v in flat {
-        if v == 0xFFFF_FFFF {
-            sets.push(std::mem::take(&mut current));
-        } else {
-            current.push(v);
-        }
-    }
-    if !current.is_empty() {
-        sets.push(current);
-    }
-    Ok(sets)
-}
-
-// ── PATHS section ─────────────────────────────────────────────────────────────
-
-fn read_paths_section(sec: &[u8], tokens: &[String]) -> Result<Vec<String>, SolidError> {
-    let mut pos = 0usize;
-    let num = ru64(sec, &mut pos)? as usize;
-    if num == 0 {
-        return Ok(vec![]);
-    }
-
-    let raw_tok_indices = read_compressed_u32(sec, &mut pos, num)?;
-    let jump_raw = read_compressed_u32(sec, &mut pos, num)?;
-
-    let mut paths = Vec::with_capacity(num);
-    let mut stack: Vec<usize> = Vec::new(); // indices into `paths`
-
-    for i in 0..num {
-        let raw = raw_tok_indices[i];
-        let is_prop = (raw & 1) != 0;
-        let tok_idx = (raw >> 1) as usize;
-
-        // jump is stored as u32 but semantically may represent "pop count"
-        let jump = jump_raw[i] as usize;
-
-        if tok_idx == 0 && !is_prop {
-            // Root "/"
-            paths.push("/".to_string());
-            stack.clear();
-            stack.push(paths.len() - 1);
-            continue;
-        }
-
-        // Pop `jump` levels
-        let new_len = stack.len().saturating_sub(jump);
-        stack.truncate(new_len);
-
-        let parent = stack.last().map(|&idx| paths[idx].as_str()).unwrap_or("/");
-        let elem = tokens.get(tok_idx).map(|s| s.as_str()).unwrap_or("_");
-
-        let new_path = if is_prop {
-            format!("{parent}.{elem}")
-        } else if parent == "/" {
-            format!("/{elem}")
-        } else {
-            format!("{parent}/{elem}")
-        };
-
-        let new_idx = paths.len();
-        paths.push(new_path);
-        stack.push(new_idx);
-    }
-
-    Ok(paths)
-}
-
-// ── SPECS section ─────────────────────────────────────────────────────────────
-
-/// Returns `Vec<(path_idx, fieldset_idx, spec_type)>`
-fn read_specs_section(sec: &[u8]) -> Result<Vec<(u32, u32, u32)>, SolidError> {
-    let mut pos = 0usize;
-    let num = ru64(sec, &mut pos)? as usize;
-    if num == 0 {
-        return Ok(vec![]);
-    }
-
-    let path_idxs = read_compressed_u32(sec, &mut pos, num)?;
-    let fieldset_idxs = read_compressed_u32(sec, &mut pos, num)?;
-    let spec_types = read_compressed_u32(sec, &mut pos, num)?;
-
-    Ok((0..num)
-        .map(|i| (path_idxs[i], fieldset_idxs[i], spec_types[i]))
-        .collect())
-}
-
-// ── Prim tree reconstruction ──────────────────────────────────────────────────
 
 fn build_doc(
-    file_data: &[u8],
-    paths: &[String],
-    specs: &[(u32, u32, u32)],
+    file: &mut Crate,
     fields: &[(u32, u64)],
-    fieldsets: &[Vec<u32>],
-    tokens: &[String],
-    strings: &[String],
+    fieldsets: &[u32],
+    spec_paths: &[i64],
+    spec_sets: &[i64],
+    spec_types: &[i64],
 ) -> Result<UsdDoc, SolidError> {
     let mut doc = UsdDoc::new();
+    let mut prims: HashMap<String, Built> = HashMap::new();
+    let mut root_children: Vec<String> = Vec::new();
+    let mut root_order: Vec<String> = Vec::new();
+    // Properties are attached once every prim exists.
+    let mut attributes: Vec<(String, Attribute)> = Vec::new();
+    let mut relationships: Vec<(String, Relationship)> = Vec::new();
 
-    // ── Pass 1: collect attribute/relationship specs by parent prim path ──────
-    let mut prim_attrs: HashMap<String, Vec<Attribute>> = HashMap::new();
-    let mut prim_rels: HashMap<String, Vec<Relationship>> = HashMap::new();
-
-    for &(path_idx, fs_idx, spec_type) in specs {
-        let path = match paths.get(path_idx as usize) {
-            Some(p) => p.clone(),
-            None => continue,
-        };
-
-        match spec_type {
-            SPEC_ATTRIBUTE => {
-                if let Some(dot) = path.rfind('.') {
-                    let parent = path[..dot].to_string();
-                    let name = path[dot + 1..].to_string();
-                    if let Some(attr) = decode_attribute_spec(
-                        &name,
-                        fs_idx as usize,
-                        fieldsets,
-                        fields,
-                        tokens,
-                        strings,
-                        file_data,
-                    ) {
-                        prim_attrs.entry(parent).or_default().push(attr);
-                    }
-                }
+    for ((&path, &set), &spec_type) in spec_paths.iter().zip(spec_sets).zip(spec_types) {
+        let path = file.path(path as u32)?;
+        let spec_type = spec_type as u32;
+        // The fields of the set, up to its terminator.
+        let mut spec: Vec<(String, u64)> = Vec::new();
+        for &field in fieldsets.iter().skip(set as u32 as usize) {
+            if field == u32::MAX {
+                break;
             }
-            SPEC_RELATIONSHIP => {
-                if let Some(dot) = path.rfind('.') {
-                    let parent = path[..dot].to_string();
-                    let name = path[dot + 1..].to_string();
-                    let rel = decode_relationship_spec(
-                        &name,
-                        fs_idx as usize,
-                        fieldsets,
-                        fields,
-                        tokens,
-                        file_data,
-                    );
-                    prim_rels.entry(parent).or_default().push(rel);
-                }
-            }
-            _ => {}
+            let &(name, rep) = fields
+                .get(field as usize)
+                .ok_or_else(|| err("field index out of range"))?;
+            spec.push((file.token(u64::from(name))?, rep));
         }
-    }
-
-    // ── Pass 2: reconstruct prim tree (DFS order) ─────────────────────────────
-    // Stack holds (path_string, prim)
-    let mut stack: Vec<(String, Prim)> = Vec::new();
-
-    let depth_of = |p: &str| -> usize {
-        if p == "/" {
-            0
-        } else {
-            p.matches('/').count()
-        }
-    };
-
-    for &(path_idx, fs_idx, spec_type) in specs {
-        let path = match paths.get(path_idx as usize) {
-            Some(p) => p.clone(),
-            None => continue,
-        };
+        file.charge(spec.len() as u64 * 64)?;
 
         match spec_type {
             SPEC_PSEUDO_ROOT => {
-                // "/" root — initialise the stack; we'll use root prims directly
-                stack.push(("/".to_string(), Prim::new(Specifier::Def, "", "")));
-            }
-            SPEC_PRIM => {
-                if path == "/" {
-                    continue;
-                }
-
-                let depth = depth_of(&path);
-
-                // Pop prim children deeper than this depth, attaching them
-                while stack.len() > depth {
-                    let (old_path, old_prim) = stack.pop().unwrap();
-                    if let Some((_, parent)) = stack.last_mut() {
-                        parent.children.push(old_prim);
-                    } else {
-                        // Direct root child
-                        doc.root_prims.push(old_prim);
-                        let _ = old_path;
+                for (key, rep) in spec {
+                    match (key.as_str(), file.decode(rep)?) {
+                        ("upAxis", Decoded::Value(UsdValue::Token(v))) => {
+                            doc.meta.up_axis = Some(v)
+                        }
+                        ("defaultPrim", Decoded::Value(UsdValue::Token(v))) => {
+                            doc.meta.default_prim = Some(v)
+                        }
+                        ("documentation", Decoded::Value(UsdValue::String(v))) => {
+                            doc.meta.doc = Some(v)
+                        }
+                        ("metersPerUnit", Decoded::Value(UsdValue::Float(v))) => {
+                            doc.meta.meters_per_unit = Some(v)
+                        }
+                        ("subLayers", Decoded::Tokens(v)) => doc.meta.sub_layers = v,
+                        ("primChildren", Decoded::Tokens(v)) => root_order = v,
+                        _ => {}
                     }
                 }
-
-                let (specifier, type_name) =
-                    decode_prim_fields(fs_idx as usize, fieldsets, fields, tokens);
-                let name = path.split('/').last().unwrap_or("_");
-                let mut prim = Prim::new(specifier, type_name, name);
-
-                // Attach collected attributes/relationships
-                prim.attributes = prim_attrs.remove(&path).unwrap_or_default();
-                prim.relationships = prim_rels.remove(&path).unwrap_or_default();
-
-                // Also extract attributes inline in the prim fieldset
-                // (e.g. "typeName", "specifier" already decoded; skip them)
-                inline_prim_attrs(
-                    &mut prim,
-                    fs_idx as usize,
-                    fieldsets,
-                    fields,
-                    tokens,
-                    strings,
-                    file_data,
-                );
-
-                stack.push((path, prim));
+            }
+            SPEC_PRIM => {
+                let Some((parent, name)) = path.rsplit_once('/') else {
+                    continue;
+                };
+                // Prims inside variants are not composed.
+                if path.contains('{') {
+                    continue;
+                }
+                if path.matches('/').count() > MAX_PRIM_DEPTH {
+                    return Err(err(format!(
+                        "prims nest deeper than {MAX_PRIM_DEPTH} levels"
+                    )));
+                }
+                let mut built = Built {
+                    prim: Prim::new(Specifier::Over, "", name),
+                    children: Vec::new(),
+                    order: Vec::new(),
+                };
+                for (key, rep) in spec {
+                    let meta = &mut built.prim.composition;
+                    match key.as_str() {
+                        "specifier" => {
+                            if let Decoded::Specifier(s) = file.decode(rep)? {
+                                built.prim.specifier = s;
+                            }
+                        }
+                        "typeName" => {
+                            if let Decoded::Value(UsdValue::Token(t)) = file.decode(rep)? {
+                                built.prim.type_name = t;
+                            }
+                        }
+                        "references" => {
+                            if let Decoded::References(list) = file.decode(rep)? {
+                                meta.references = list;
+                            }
+                        }
+                        "payload" => {
+                            if let Decoded::References(list) = file.decode(rep)? {
+                                meta.payloads = list;
+                            }
+                        }
+                        "inheritPaths" => {
+                            if let Decoded::Paths(list) = file.decode(rep)? {
+                                meta.inherits = list;
+                            }
+                        }
+                        "active" => {
+                            if let Decoded::Value(UsdValue::Bool(v)) = file.decode(rep)? {
+                                meta.active = Some(v);
+                            }
+                        }
+                        "instanceable" => {
+                            if let Decoded::Value(UsdValue::Bool(v)) = file.decode(rep)? {
+                                meta.instanceable = Some(v);
+                            }
+                        }
+                        "variantSetNames" => meta.unsupported.push("variantSets".into()),
+                        "specializes" => meta.unsupported.push("specializes".into()),
+                        "primChildren" => {
+                            if let Decoded::Tokens(v) = file.decode(rep)? {
+                                built.order = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let parent = if parent.is_empty() {
+                    &mut root_children
+                } else {
+                    // Paths are stored parents first.
+                    match prims.get_mut(parent) {
+                        Some(p) => &mut p.children,
+                        None => continue,
+                    }
+                };
+                parent.push(path.clone());
+                prims.insert(path, built);
+            }
+            SPEC_ATTRIBUTE => {
+                let Some((prim, name)) = path.rsplit_once('.') else {
+                    continue;
+                };
+                if is_unused(name) {
+                    continue;
+                }
+                let mut attr = Attribute {
+                    name: name.to_string(),
+                    type_name: String::new(),
+                    value: None,
+                    uniform: false,
+                };
+                let mut samples = None;
+                let mut connections = Vec::new();
+                for (key, rep) in spec {
+                    match key.as_str() {
+                        "typeName" => {
+                            if let Decoded::Value(UsdValue::Token(t)) = file.decode(rep)? {
+                                attr.type_name = t;
+                            }
+                        }
+                        "variability" => attr.uniform = rep & VR_PAYLOAD_MASK == 1,
+                        "interpolation" => {
+                            if let Decoded::Value(v) = file.decode(rep)? {
+                                attributes.push((
+                                    prim.to_string(),
+                                    Attribute::new(format!("{name}:interpolation"), "token", v),
+                                ));
+                            }
+                        }
+                        "default" => {
+                            if let Decoded::Value(v) = file.decode(rep)? {
+                                attr.value = Some(v);
+                            }
+                        }
+                        "timeSamples" => samples = Some(rep),
+                        "connectionPaths" => {
+                            if let Decoded::Paths(list) = file.decode(rep)? {
+                                connections = list_items(list);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if attr.value.is_none() {
+                    if let Some(rep) = samples {
+                        attr.value = file.first_sample(rep)?;
+                    }
+                }
+                if !connections.is_empty() {
+                    relationships.push((
+                        prim.to_string(),
+                        Relationship::new(format!("{name}.connect"), connections),
+                    ));
+                }
+                attributes.push((prim.to_string(), attr));
+            }
+            SPEC_RELATIONSHIP => {
+                let Some((prim, name)) = path.rsplit_once('.') else {
+                    continue;
+                };
+                let mut targets = Vec::new();
+                for (key, rep) in spec {
+                    if key == "targetPaths" {
+                        if let Decoded::Paths(list) = file.decode(rep)? {
+                            targets = list_items(list);
+                        }
+                    }
+                }
+                relationships.push((prim.to_string(), Relationship::new(name, targets)));
             }
             _ => {}
         }
     }
 
-    // Drain remaining stack
-    while let Some((_, prim)) = stack.pop() {
-        if let Some((_, parent)) = stack.last_mut() {
-            parent.children.push(prim);
-        } else if prim.type_name != "" || !prim.children.is_empty() {
-            doc.root_prims.push(prim);
+    for (path, attr) in attributes {
+        if let Some(built) = prims.get_mut(&path) {
+            built.prim.attributes.push(attr);
+        }
+    }
+    for (path, rel) in relationships {
+        if let Some(built) = prims.get_mut(&path) {
+            built.prim.relationships.push(rel);
         }
     }
 
-    // Stage metadata — look for the pseudo-root fieldset
-    if let Some(&(_, fs_idx, SPEC_PSEUDO_ROOT)) = specs.first() {
-        doc.meta = decode_stage_meta(
-            fs_idx as usize,
-            fieldsets,
-            fields,
-            tokens,
-            strings,
-            file_data,
-        );
-    }
-
+    doc.root_prims = assemble(&mut prims, root_children, &root_order);
     Ok(doc)
 }
 
-// ── Field/attribute decoding ──────────────────────────────────────────────────
-
-fn decode_prim_fields(
-    fs_idx: usize,
-    fieldsets: &[Vec<u32>],
-    fields: &[(u32, u64)],
-    tokens: &[String],
-) -> (Specifier, String) {
-    let mut specifier = Specifier::Def;
-    let mut type_name = String::new();
-
-    let set = match fieldsets.get(fs_idx) {
-        Some(s) => s,
-        None => return (specifier, type_name),
-    };
-    for &fi in set {
-        let (name_tok, vrep) = match fields.get(fi as usize) {
-            Some(f) => *f,
-            None => continue,
-        };
-        let key = tokens
-            .get(name_tok as usize)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        match key {
-            "specifier" => {
-                let payload = vrep & VR_PAYLOAD_MASK;
-                specifier = match payload {
-                    0 => Specifier::Def,
-                    1 => Specifier::Over,
-                    2 => Specifier::Class,
-                    _ => Specifier::Def,
-                };
-            }
-            "typeName" => {
-                let payload = vrep & VR_PAYLOAD_MASK;
-                if (vrep & VR_IS_INLINED) != 0 {
-                    let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-                    if ty_code == TY_TOKEN {
-                        type_name = tokens.get(payload as usize).cloned().unwrap_or_default();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (specifier, type_name)
-}
-
-fn inline_prim_attrs(
-    prim: &mut Prim,
-    fs_idx: usize,
-    fieldsets: &[Vec<u32>],
-    fields: &[(u32, u64)],
-    tokens: &[String],
-    strings: &[String],
-    file_data: &[u8],
-) {
-    // Some attrs live directly in the prim fieldset under their name
-    // e.g. "metersPerUnit", "upAxis", "documentation" at the pseudo-root
-    // For mesh prims, geometry attrs are usually in sub-specs, not here.
-    let set = match fieldsets.get(fs_idx) {
-        Some(s) => s,
-        None => return,
-    };
-    for &fi in set {
-        let (name_tok, vrep) = match fields.get(fi as usize) {
-            Some(f) => *f,
-            None => continue,
-        };
-        let key = tokens
-            .get(name_tok as usize)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        // Skip structural fields already handled
-        if matches!(
-            key,
-            "specifier" | "typeName" | "properties" | "primChildren"
-        ) {
-            continue;
-        }
-
-        if let Some(val) = decode_value(vrep, file_data, tokens, strings) {
-            // Guess the type_name from the type code
-            let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-            let type_name = type_name_str(ty_code, vrep);
-            prim.attributes.push(Attribute {
-                name: key.to_string(),
-                type_name: type_name.into(),
-                value: Some(val),
-                uniform: false,
-            });
-        }
+fn list_items(list: ListOp<String>) -> Vec<String> {
+    match list.explicit {
+        Some(items) => items,
+        None => list.prepended.into_iter().chain(list.appended).collect(),
     }
 }
 
-fn decode_attribute_spec(
-    name: &str,
-    fs_idx: usize,
-    fieldsets: &[Vec<u32>],
-    fields: &[(u32, u64)],
-    tokens: &[String],
-    strings: &[String],
-    file_data: &[u8],
-) -> Option<Attribute> {
-    let set = fieldsets.get(fs_idx)?;
-    let mut type_name = String::new();
-    let mut value = None;
-    let mut uniform = false;
-
-    for &fi in set {
-        let (name_tok, vrep) = fields.get(fi as usize).copied()?;
-        let key = tokens
-            .get(name_tok as usize)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        match key {
-            "typeName" => {
-                if (vrep & VR_IS_INLINED) != 0 {
-                    let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-                    if ty_code == TY_TOKEN {
-                        type_name = tokens
-                            .get((vrep & VR_PAYLOAD_MASK) as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                    }
-                }
-            }
-            "variability" => {
-                if (vrep & VR_PAYLOAD_MASK) == 1 {
-                    uniform = true;
-                }
-            }
-            "default" => {
-                value = decode_value(vrep, file_data, tokens, strings);
-                if type_name.is_empty() {
-                    let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-                    type_name = type_name_str(ty_code, vrep).into();
-                }
-            }
-            "timeSamples" => {
-                // Decode first time sample as the "default" value
-                value = decode_time_samples_first(vrep, file_data, tokens, strings);
-            }
-            _ => {}
-        }
-    }
-
-    Some(Attribute {
-        name: name.to_string(),
-        type_name,
-        value,
-        uniform,
-    })
-}
-
-fn decode_relationship_spec(
-    name: &str,
-    fs_idx: usize,
-    fieldsets: &[Vec<u32>],
-    fields: &[(u32, u64)],
-    tokens: &[String],
-    file_data: &[u8],
-) -> Relationship {
-    let mut target = None;
-    if let Some(set) = fieldsets.get(fs_idx) {
-        for &fi in set {
-            if let Some(&(name_tok, vrep)) = fields.get(fi as usize) {
-                let key = tokens
-                    .get(name_tok as usize)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                if key == "targetPaths" || key == "connectionPaths" {
-                    // Target is a list of SdfPaths stored as a token/string
-                    if (vrep & VR_IS_INLINED) != 0 {
-                        let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-                        if ty_code == TY_TOKEN {
-                            target = tokens.get((vrep & VR_PAYLOAD_MASK) as usize).cloned();
-                        }
-                    } else {
-                        // Read string from file offset
-                        let offset = (vrep & VR_PAYLOAD_MASK) as usize;
-                        if offset + 8 <= file_data.len() {
-                            let mut p = offset;
-                            if let Ok(count) = ru64(file_data, &mut p) {
-                                if count > 0 {
-                                    if let Ok(idx) = ru32(file_data, &mut p) {
-                                        target = tokens.get(idx as usize).cloned();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    break;
-                }
-                let _ = file_data;
-            }
-        }
-    }
-    Relationship {
-        name: name.to_string(),
-        target,
-    }
-}
-
-fn decode_stage_meta(
-    fs_idx: usize,
-    fieldsets: &[Vec<u32>],
-    fields: &[(u32, u64)],
-    tokens: &[String],
-    strings: &[String],
-    file_data: &[u8],
-) -> StageMeta {
-    let mut meta = StageMeta::default();
-    let set = match fieldsets.get(fs_idx) {
-        Some(s) => s,
-        None => return meta,
-    };
-
-    for &fi in set {
-        let (name_tok, vrep) = match fields.get(fi as usize) {
-            Some(f) => *f,
-            None => continue,
-        };
-        let key = tokens
-            .get(name_tok as usize)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-
-        if let Some(val) = decode_value(vrep, file_data, tokens, strings) {
-            match key {
-                "upAxis" => meta.up_axis = val_as_string(&val),
-                "defaultPrim" => meta.default_prim = val_as_string(&val),
-                "doc" => meta.doc = val_as_string(&val),
-                "metersPerUnit" => meta.meters_per_unit = val_as_f64(&val),
-                _ => {}
-            }
-        }
-    }
-    meta
-}
-
-// ── Value decoding ────────────────────────────────────────────────────────────
-
-fn decode_value(
-    vrep: u64,
-    file_data: &[u8],
-    tokens: &[String],
-    strings: &[String],
-) -> Option<UsdValue> {
-    let ty_code = ((vrep >> VR_TYPE_SHIFT) & VR_TYPE_MASK) as u8;
-    let is_inlined = (vrep & VR_IS_INLINED) != 0;
-    let is_array = (vrep & VR_IS_ARRAY) != 0;
-    let is_comp = (vrep & VR_IS_COMPRESSED) != 0;
-    let payload = vrep & VR_PAYLOAD_MASK;
-
-    if is_array {
-        return decode_array_value(
-            ty_code,
-            payload as usize,
-            is_comp,
-            file_data,
-            tokens,
-            strings,
-        );
-    }
-
-    if is_inlined {
-        return decode_inline_value(ty_code, payload, tokens, strings);
-    }
-
-    // Non-inline scalar at file offset
-    let offset = payload as usize;
-    decode_scalar_at(ty_code, offset, file_data, tokens, strings)
-}
-
-fn decode_inline_value(
-    ty_code: u8,
-    payload: u64,
-    tokens: &[String],
-    strings: &[String],
-) -> Option<UsdValue> {
-    match ty_code {
-        TY_BOOL => Some(UsdValue::Bool(payload & 1 != 0)),
-        TY_INT => Some(UsdValue::Int(payload as i32 as i64)),
-        TY_UINT => Some(UsdValue::Int(payload as i64)),
-        TY_HALF => {
-            let h = payload as u16;
-            Some(UsdValue::Float(half_to_f64(h)))
-        }
-        TY_FLOAT => {
-            let bits = payload as u32;
-            Some(UsdValue::Float(f32::from_bits(bits) as f64))
-        }
-        TY_TOKEN => Some(UsdValue::Token(
-            tokens.get(payload as usize).cloned().unwrap_or_default(),
-        )),
-        TY_STRING => Some(UsdValue::String(
-            strings.get(payload as usize).cloned().unwrap_or_default(),
-        )),
-        TY_ASSET => Some(UsdValue::Asset(
-            tokens.get(payload as usize).cloned().unwrap_or_default(),
-        )),
-        TY_SPECIFIER => Some(UsdValue::Int(payload as i64)),
-        TY_VARIABILITY => Some(UsdValue::Int(payload as i64)),
-        _ => None,
-    }
-}
-
-fn decode_scalar_at(
-    ty_code: u8,
-    offset: usize,
-    file_data: &[u8],
-    tokens: &[String],
-    strings: &[String],
-) -> Option<UsdValue> {
-    let d = file_data;
-    match ty_code {
-        TY_DOUBLE => {
-            if offset + 8 > d.len() {
-                return None;
-            }
-            Some(UsdValue::Float(f64::from_le_bytes(
-                d[offset..offset + 8].try_into().ok()?,
-            )))
-        }
-        TY_FLOAT => {
-            if offset + 4 > d.len() {
-                return None;
-            }
-            Some(UsdValue::Float(f32::from_bits(u32::from_le_bytes(
-                d[offset..offset + 4].try_into().ok()?,
-            )) as f64))
-        }
-        TY_VEC2F | TY_VEC2D => {
-            if offset + 8 > d.len() {
-                return None;
-            }
-            let a = f32::from_bits(u32::from_le_bytes(d[offset..offset + 4].try_into().ok()?));
-            let b = f32::from_bits(u32::from_le_bytes(
-                d[offset + 4..offset + 8].try_into().ok()?,
-            ));
-            Some(UsdValue::Vec2f([a as f64, b as f64]))
-        }
-        TY_VEC3F | TY_VEC3D | TY_VEC3I => {
-            if offset + 12 > d.len() {
-                return None;
-            }
-            let x = f32::from_bits(u32::from_le_bytes(d[offset..offset + 4].try_into().ok()?));
-            let y = f32::from_bits(u32::from_le_bytes(
-                d[offset + 4..offset + 8].try_into().ok()?,
-            ));
-            let z = f32::from_bits(u32::from_le_bytes(
-                d[offset + 8..offset + 12].try_into().ok()?,
-            ));
-            Some(UsdValue::Vec3f([x as f64, y as f64, z as f64]))
-        }
-        TY_VEC4F | TY_QUATF => {
-            if offset + 16 > d.len() {
-                return None;
-            }
-            let x = f32::from_bits(u32::from_le_bytes(d[offset..offset + 4].try_into().ok()?));
-            let y = f32::from_bits(u32::from_le_bytes(
-                d[offset + 4..offset + 8].try_into().ok()?,
-            ));
-            let z = f32::from_bits(u32::from_le_bytes(
-                d[offset + 8..offset + 12].try_into().ok()?,
-            ));
-            let w = f32::from_bits(u32::from_le_bytes(
-                d[offset + 12..offset + 16].try_into().ok()?,
-            ));
-            Some(UsdValue::Vec4f([x as f64, y as f64, z as f64, w as f64]))
-        }
-        TY_MATRIX4D => {
-            if offset + 128 > d.len() {
-                return None;
-            }
-            let mut m = [[0f64; 4]; 4];
-            for row in 0..4 {
-                for col in 0..4 {
-                    let o = offset + (row * 4 + col) * 8;
-                    m[row][col] = f64::from_le_bytes(d[o..o + 8].try_into().ok()?);
-                }
-            }
-            Some(UsdValue::Matrix4d(m))
-        }
-        TY_STRING => {
-            if offset + 4 > d.len() {
-                return None;
-            }
-            let idx = u32::from_le_bytes(d[offset..offset + 4].try_into().ok()?) as usize;
-            Some(UsdValue::String(
-                strings.get(idx).cloned().unwrap_or_default(),
-            ))
-        }
-        TY_TOKEN | TY_ASSET => {
-            if offset + 4 > d.len() {
-                return None;
-            }
-            let idx = u32::from_le_bytes(d[offset..offset + 4].try_into().ok()?) as usize;
-            let s = tokens.get(idx).cloned().unwrap_or_default();
-            if ty_code == TY_ASSET {
-                Some(UsdValue::Asset(s))
-            } else {
-                Some(UsdValue::Token(s))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn decode_array_value(
-    ty_code: u8,
-    offset: usize,
-    is_comp: bool,
-    file_data: &[u8],
-    tokens: &[String],
-    _strings: &[String],
-) -> Option<UsdValue> {
-    let d = file_data;
-    if offset + 8 > d.len() {
-        return None;
-    }
-
-    let count = u64::from_le_bytes(d[offset..offset + 8].try_into().ok()?) as usize;
-    let data_start = offset + 8;
-
-    match ty_code {
-        TY_INT | TY_UINT | TY_VEC3I => {
-            let bytes = read_maybe_compressed_bytes(d, data_start, count * 4, is_comp)?;
-            let vals: Vec<i64> = bytes
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64)
-                .collect();
-            Some(UsdValue::IntArray(vals))
-        }
-        TY_FLOAT | TY_HALF => {
-            let bytes = read_float_bytes(d, data_start, count * 4, is_comp)?;
-            let vals: Vec<f64> = bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())) as f64)
-                .collect();
-            Some(UsdValue::FloatArray(vals))
-        }
-        TY_DOUBLE => {
-            let bytes = read_maybe_compressed_bytes(d, data_start, count * 8, is_comp)?;
-            let vals: Vec<f64> = bytes
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Some(UsdValue::FloatArray(vals))
-        }
-        TY_VEC2F | TY_VEC2D => {
-            let bytes = read_float_bytes(d, data_start, count * 8, is_comp)?;
-            let vals: Vec<[f64; 2]> = bytes
-                .chunks_exact(8)
-                .map(|c| {
-                    let a = f32::from_bits(u32::from_le_bytes(c[0..4].try_into().unwrap()));
-                    let b = f32::from_bits(u32::from_le_bytes(c[4..8].try_into().unwrap()));
-                    [a as f64, b as f64]
-                })
-                .collect();
-            Some(UsdValue::Vec2fArray(vals))
-        }
-        TY_VEC3F | TY_VEC3D => {
-            let bytes = read_float_bytes(d, data_start, count * 12, is_comp)?;
-            let vals: Vec<[f64; 3]> = bytes
-                .chunks_exact(12)
-                .map(|c| {
-                    let x = f32::from_bits(u32::from_le_bytes(c[0..4].try_into().unwrap()));
-                    let y = f32::from_bits(u32::from_le_bytes(c[4..8].try_into().unwrap()));
-                    let z = f32::from_bits(u32::from_le_bytes(c[8..12].try_into().unwrap()));
-                    [x as f64, y as f64, z as f64]
-                })
-                .collect();
-            Some(UsdValue::Vec3fArray(vals))
-        }
-        TY_TOKEN => {
-            let bytes = read_maybe_compressed_bytes(d, data_start, count * 4, is_comp)?;
-            let toks: Vec<String> = bytes
-                .chunks_exact(4)
-                .map(|c| {
-                    let idx = u32::from_le_bytes(c.try_into().unwrap()) as usize;
-                    tokens.get(idx).cloned().unwrap_or_default()
-                })
-                .collect();
-            Some(UsdValue::TokenArray(toks))
-        }
-        _ => None,
-    }
-}
-
-/// Read array bytes, applying optional lz4 decompression.
-/// `expected_raw_bytes` is the uncompressed byte count.
-fn read_maybe_compressed_bytes(
-    d: &[u8],
-    data_start: usize,
-    expected_raw_bytes: usize,
-    is_comp: bool,
-) -> Option<Vec<u8>> {
-    if !is_comp {
-        if data_start + expected_raw_bytes > d.len() {
-            return None;
-        }
-        return Some(d[data_start..data_start + expected_raw_bytes].to_vec());
-    }
-    // Compressed: uint64 compressedSize + lz4 data
-    if data_start + 8 > d.len() {
-        return None;
-    }
-    let comp_sz = u64::from_le_bytes(d[data_start..data_start + 8].try_into().ok()?) as usize;
-    let src = d.get(data_start + 8..data_start + 8 + comp_sz)?;
-    lz4_decompress(src, expected_raw_bytes).ok()
-}
-
-/// Like `read_maybe_compressed_bytes` but also applies XOR delta decode for float data.
-fn read_float_bytes(
-    d: &[u8],
-    data_start: usize,
-    expected_raw_bytes: usize,
-    is_comp: bool,
-) -> Option<Vec<u8>> {
-    let mut bytes = read_maybe_compressed_bytes(d, data_start, expected_raw_bytes, is_comp)?;
-    if is_comp {
-        // Undo XOR delta encoding (applied before lz4 in USD)
-        let u32s: &mut [u32] = bytemuck_cast_slice_mut(&mut bytes)?;
-        let mut prev = 0u32;
-        for v in u32s.iter_mut() {
-            *v ^= prev;
-            prev = *v;
-        }
-    }
-    Some(bytes)
-}
-
-/// Zero-copy cast of `&mut [u8]` to `&mut [u32]` (only if len is divisible by 4).
-fn bytemuck_cast_slice_mut(bytes: &mut Vec<u8>) -> Option<&mut [u32]> {
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    // SAFETY: u8 and u32 have no validity invariants; alignment ensured by Vec.
-    // We re-allocate to guarantee 4-byte alignment.
-    let aligned: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+/// Builds the prim tree below `paths`, in `order` (the source's child order).
+/// Depth is bounded by [`MAX_PRIM_DEPTH`].
+fn assemble(prims: &mut HashMap<String, Built>, paths: Vec<String>, order: &[String]) -> Vec<Prim> {
+    let mut children: Vec<Prim> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let mut built = prims.remove(&path)?;
+            built.prim.children = assemble(prims, built.children, &built.order);
+            Some(built.prim)
+        })
         .collect();
-    *bytes = aligned.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let ptr = bytes.as_mut_ptr() as *mut u32;
-    let len = bytes.len() / 4;
-    // SAFETY: ptr came from Vec<u8> with len%4==0; we own the data.
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    let rank: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    children.sort_by_key(|p| rank.get(p.name.as_str()).copied().unwrap_or(usize::MAX));
+    children
 }
 
-/// Decode the "first" time sample from a timeSamples value rep.
-/// Returns the value of the earliest keyframe.
-fn decode_time_samples_first(
-    vrep: u64,
-    file_data: &[u8],
-    tokens: &[String],
-    strings: &[String],
-) -> Option<UsdValue> {
-    // TimeSamples are stored as a dict-like structure at file offset.
-    // Layout: uint64 count, then for each sample: (double time, ValueRep value)
-    let is_inlined = (vrep & VR_IS_INLINED) != 0;
-    if is_inlined {
-        return None;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let offset = (vrep & VR_PAYLOAD_MASK) as usize;
-    if offset + 8 > file_data.len() {
-        return None;
-    }
+    #[test]
+    fn single_and_chunked_blocks_decode() {
+        let data: Vec<u8> = (0..10_000u32)
+            .flat_map(|i| (i * 7 % 251).to_le_bytes())
+            .collect();
+        let mut single = vec![0u8];
+        single.extend_from_slice(&lz4_flex::block::compress(&data));
+        assert_eq!(tf_fast_decompress(&single, data.len()).unwrap(), data);
 
-    let mut pos = offset;
-    let count = ru64(file_data, &mut pos).ok()? as usize;
-    if count == 0 {
-        return None;
-    }
-
-    // Skip the double time value (8 bytes)
-    pos += 8;
-
-    // Read the ValueRep of the first sample
-    if pos + 8 > file_data.len() {
-        return None;
-    }
-    let sample_vrep = ru64(file_data, &mut pos).ok()?;
-    decode_value(sample_vrep, file_data, tokens, strings)
-}
-
-// ── Compressed integer reading ────────────────────────────────────────────────
-
-/// Read a count-prefixed, potentially lz4-compressed array of uint32.
-///
-/// Wire format (after the `count` u64 already consumed by caller):
-/// `compressedSize: u64`, then `compressedSize` bytes of either raw or lz4 data.
-/// If `compressedSize == count * 4` the data is raw; otherwise lz4.
-fn read_compressed_u32(data: &[u8], pos: &mut usize, count: usize) -> Result<Vec<u32>, SolidError> {
-    if count == 0 {
-        return Ok(vec![]);
-    }
-    let uncompressed_size = count * 4;
-    let compressed_size = ru64(data, pos)? as usize;
-
-    let raw = if compressed_size == uncompressed_size {
-        // Not actually compressed — raw bytes
-        let bytes = rbytes(data, pos, compressed_size)?;
-        bytes.to_vec()
-    } else {
-        let bytes = rbytes(data, pos, compressed_size)?;
-        lz4_decompress(bytes, uncompressed_size)?
-    };
-
-    Ok(raw
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect())
-}
-
-// ── LZ4 decompression ─────────────────────────────────────────────────────────
-
-fn lz4_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>, SolidError> {
-    // USD's binary format stores some blocks as raw LZ4 block data (no frame header).
-    // Some exporters may add small amounts of alignment/padding in front of the block.
-
-    // 1) Try raw block decompress (most common in USD files)
-    if let Ok(out) = lz4_flex::block::decompress(src, expected) {
-        return Ok(out);
-    }
-
-    // 1b) Try skipping a few bytes (alignment/padding) and see if a valid block begins.
-    // This helps with USD writers that emit zero padding or a small header before the LZ4 block.
-    for skip in 1..=16 {
-        if src.len() <= skip {
-            break;
+        let (a, b) = data.split_at(17_000);
+        let mut chunked = vec![2u8];
+        for part in [a, b] {
+            let block = lz4_flex::block::compress(part);
+            chunked.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            chunked.extend_from_slice(&block);
         }
-        if let Ok(out) = lz4_flex::block::decompress(&src[skip..], expected) {
-            println!(
-                "USDC lz4 decompress: succeeded after skipping {} bytes of padding",
-                skip
-            );
-            return Ok(out);
-        }
+        assert_eq!(tf_fast_decompress(&chunked, data.len()).unwrap(), data);
+        // More output than allowed is an error, not a truncation.
+        assert!(tf_fast_decompress(&chunked, data.len() - 1).is_err());
+        assert!(tf_fast_decompress(&[0, 1, 2], usize::MAX / 2).is_err());
     }
 
-    // 2) Fallback: try LZ4 frame decompression if the data starts with a known frame magic.
-    if src.len() >= 4 {
-        const LZ4F_MAGIC_NUMBER: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
-        const LZ4F_LEGACY_MAGIC_NUMBER: [u8; 4] = [0x02, 0x21, 0x4C, 0x18];
-        if src.starts_with(&LZ4F_MAGIC_NUMBER) || src.starts_with(&LZ4F_LEGACY_MAGIC_NUMBER) {
-            let mut out = Vec::with_capacity(expected);
-            let mut reader = std::io::Cursor::new(src);
-            let mut decoder = lz4_flex::frame::FrameDecoder::new(&mut reader);
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| SolidError::parse(format!("USDC lz4 frame decompress: {e}")))?;
-
-            if out.len() != expected {
-                return Err(SolidError::parse(format!(
-                    "USDC lz4 decompress: expected {} bytes but got {} bytes from frame format",
-                    expected,
-                    out.len()
-                )));
-            }
-
-            return Ok(out);
-        }
-    }
-
-    // 3) Try LZ4 size-prepended block format (common in some toolchains)
-    if src.len() >= 4 {
-        if let Ok(out) = lz4_flex::block::decompress_size_prepended(src) {
-            if out.len() == expected {
-                return Ok(out);
-            }
-        }
-
-        // Some writers may add a small padding header before the size-prefixed block.
-        for skip in 1..=4 {
-            if src.len() <= skip {
-                break;
-            }
-            if let Ok(out) = lz4_flex::block::decompress_size_prepended(&src[skip..]) {
-                if out.len() == expected {
-                    println!("USDC lz4 decompress: succeeded after skipping {} bytes before size-prefixed block", skip);
-                    return Ok(out);
+    /// Integers coded by hand: common delta 1, then each width.
+    #[test]
+    fn integer_compression_decodes_every_width() {
+        for wide in [false, true] {
+            let deltas: [i64; 5] = [1, 1, -3, 1000, 100_000];
+            let codes: [u8; 5] = [0, 0, 1, 2, 3];
+            let width = if wide { 8 } else { 4 };
+            let mut raw = 1i64.to_le_bytes()[..width].to_vec();
+            raw.extend([
+                codes[0] | codes[1] << 2 | codes[2] << 4 | codes[3] << 6,
+                codes[4],
+            ]);
+            for (d, c) in deltas.iter().zip(codes) {
+                if c != 0 {
+                    raw.extend_from_slice(&d.to_le_bytes()[..(width / 4) << (c - 1)]);
                 }
             }
+            let mut src = vec![0u8];
+            src.extend_from_slice(&lz4_flex::block::compress(&raw));
+            let values = decompress_ints(&src, 5, wide).unwrap();
+            // Both widths accumulate the same deltas.
+            assert_eq!(values, [1, 2, -1, 999, 100_999], "wide {wide}");
         }
     }
 
-    // As a last resort, if the caller marked this as compressed but the data is already
-    // the expected size, treat it as uncompressed. Some USD writers may set the compression
-    // bit even when they store raw data.
-    if src.len() == expected {
-        println!(
-            "USDC lz4 decompress: expected compressed data but got raw bytes; returning raw slice"
+    fn block(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8];
+        out.extend_from_slice(&lz4_flex::block::compress(data));
+        let mut sized = (out.len() as u64).to_le_bytes().to_vec();
+        sized.extend(out);
+        sized
+    }
+
+    /// Integer compression with every delta written in full.
+    fn ints(values: &[i32]) -> Vec<u8> {
+        let mut raw = 0i32.to_le_bytes().to_vec();
+        raw.extend(std::iter::repeat_n(0xff, values.len().div_ceil(4)));
+        let mut prev = 0;
+        for &v in values {
+            raw.extend((v - prev).to_le_bytes());
+            prev = v;
+        }
+        block(&raw)
+    }
+
+    /// A crate holding `/T`, a mesh of six triangles over one quad.
+    fn one_mesh_crate() -> Vec<u8> {
+        let tokens = [
+            "",
+            "T",
+            "points",
+            "faceVertexCounts",
+            "faceVertexIndices",
+            "specifier",
+            "typeName",
+            "Mesh",
+            "default",
+            "defaultPrim",
+        ];
+        let token = |name: &str| tokens.iter().position(|t| *t == name).unwrap() as i32;
+        let mut file = vec![0u8; BOOTSTRAP_SIZE];
+        file[..8].copy_from_slice(MAGIC);
+        file[9] = 9;
+
+        // Array values.
+        let points = file.len() as u64;
+        file.extend(4u64.to_le_bytes());
+        for v in [0.0f32, 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.] {
+            file.extend(v.to_le_bytes());
+        }
+        let counts = file.len() as u64;
+        file.extend(6u64.to_le_bytes());
+        for _ in 0..6 {
+            file.extend(3i32.to_le_bytes());
+        }
+        let indices = file.len() as u64;
+        let corners: Vec<i32> = [0, 1, 2, 0, 2, 3].repeat(3);
+        file.extend((corners.len() as u64).to_le_bytes());
+        file.extend(ints(&corners));
+
+        let rep = |ty: u8, flags: u64, payload: u64| flags | u64::from(ty) << 48 | payload;
+        let inline = |ty: u8, name: &str| rep(ty, VR_IS_INLINED, token(name) as u64);
+        let fields: [(&str, u64); 6] = [
+            ("defaultPrim", inline(TY_TOKEN, "T")),
+            ("specifier", rep(42, VR_IS_INLINED, 0)),
+            ("typeName", inline(TY_TOKEN, "Mesh")),
+            ("default", rep(24, VR_IS_ARRAY, points)),
+            ("default", rep(TY_INT, VR_IS_ARRAY, counts)),
+            (
+                "default",
+                rep(TY_INT, VR_IS_ARRAY | VR_IS_COMPRESSED, indices),
+            ),
+        ];
+        let fieldsets = [0, -1, 1, 2, -1, 3, -1, 4, -1, 5, -1];
+
+        let mut sections: Vec<(&str, u64, u64)> = Vec::new();
+        let mut section = |file: &mut Vec<u8>, name: &'static str, data: Vec<u8>| {
+            sections.push((name, file.len() as u64, data.len() as u64));
+            file.extend(data);
+        };
+
+        let raw: Vec<u8> = tokens.iter().flat_map(|t| t.bytes().chain([0])).collect();
+        let mut data = (tokens.len() as u64).to_le_bytes().to_vec();
+        data.extend((raw.len() as u64).to_le_bytes());
+        data.extend(block(&raw));
+        section(&mut file, "TOKENS", data);
+        section(&mut file, "STRINGS", 0u64.to_le_bytes().to_vec());
+
+        let mut data = (fields.len() as u64).to_le_bytes().to_vec();
+        data.extend(ints(&fields.map(|f| token(f.0))));
+        let reps: Vec<u8> = fields.iter().flat_map(|f| f.1.to_le_bytes()).collect();
+        data.extend(block(&reps));
+        section(&mut file, "FIELDS", data);
+
+        let mut data = (fieldsets.len() as u64).to_le_bytes().to_vec();
+        data.extend(ints(&fieldsets));
+        section(&mut file, "FIELDSETS", data);
+
+        // `/`, `/T` and three properties of `/T`.
+        let mut data = 5u64.to_le_bytes().to_vec();
+        data.extend(5u64.to_le_bytes());
+        data.extend(ints(&[0, 1, 2, 3, 4]));
+        data.extend(ints(&[
+            0,
+            token("T"),
+            -token("points"),
+            -token("faceVertexCounts"),
+            -token("faceVertexIndices"),
+        ]));
+        data.extend(ints(&[-1, -1, 0, 0, -2]));
+        section(&mut file, "PATHS", data);
+
+        let mut data = 5u64.to_le_bytes().to_vec();
+        data.extend(ints(&[0, 1, 2, 3, 4]));
+        data.extend(ints(&[0, 2, 5, 7, 9]));
+        data.extend(ints(&[7, 6, 1, 1, 1]));
+        section(&mut file, "SPECS", data);
+
+        let toc = file.len() as u64;
+        file[16..24].copy_from_slice(&toc.to_le_bytes());
+        file.extend((sections.len() as u64).to_le_bytes());
+        for (name, start, size) in sections {
+            let mut fixed = [0u8; 16];
+            fixed[..name.len()].copy_from_slice(name.as_bytes());
+            file.extend(fixed);
+            file.extend(start.to_le_bytes());
+            file.extend(size.to_le_bytes());
+        }
+        file
+    }
+
+    #[test]
+    fn a_small_crate_reads_and_every_truncation_is_an_error() {
+        let file = one_mesh_crate();
+        let doc = read(&file).unwrap();
+        assert_eq!(doc.meta.default_prim.as_deref(), Some("T"));
+        let mesh = doc.root_prim("T").unwrap();
+        assert_eq!(mesh.type_name, "Mesh");
+        assert_eq!(mesh.specifier, Specifier::Def);
+        let value = |name: &str| mesh.attr(name).unwrap().value.clone().unwrap();
+        assert!(matches!(value("points"), UsdValue::Vec3fArray(p) if p[2] == [1.0, 1.0, 0.0]));
+        assert_eq!(
+            value("faceVertexIndices"),
+            UsdValue::IntArray([0, 1, 2, 0, 2, 3].repeat(3))
         );
-        return Ok(src.to_vec());
-    }
-
-    Err(SolidError::parse(
-        "USDC lz4 decompress: data is not a valid LZ4 block/frame/size-prefixed block",
-    ))
-}
-
-// ── Low-level byte readers ────────────────────────────────────────────────────
-
-fn ru8(d: &[u8], pos: &mut usize) -> Result<u8, SolidError> {
-    let v = *d
-        .get(*pos)
-        .ok_or_else(|| SolidError::parse("USDC: unexpected EOF (u8)"))?;
-    *pos += 1;
-    Ok(v)
-}
-
-fn ru16(d: &[u8], pos: &mut usize) -> Result<u16, SolidError> {
-    let s = d
-        .get(*pos..*pos + 2)
-        .ok_or_else(|| SolidError::parse("USDC: unexpected EOF (u16)"))?;
-    *pos += 2;
-    Ok(u16::from_le_bytes(s.try_into().unwrap()))
-}
-
-fn ru32(d: &[u8], pos: &mut usize) -> Result<u32, SolidError> {
-    let s = d
-        .get(*pos..*pos + 4)
-        .ok_or_else(|| SolidError::parse("USDC: unexpected EOF (u32)"))?;
-    *pos += 4;
-    Ok(u32::from_le_bytes(s.try_into().unwrap()))
-}
-
-fn ru64(d: &[u8], pos: &mut usize) -> Result<u64, SolidError> {
-    if *pos + 8 > d.len() {
-        return Err(SolidError::parse(format!(
-            "USDC: unexpected EOF (u64) at pos {} of {}",
-            pos,
-            d.len()
-        )));
-    }
-    let s = &d[*pos..*pos + 8];
-    *pos += 8;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
-}
-
-fn ri64(d: &[u8], pos: &mut usize) -> Result<i64, SolidError> {
-    let s = d
-        .get(*pos..*pos + 8)
-        .ok_or_else(|| SolidError::parse("USDC: unexpected EOF (i64)"))?;
-    *pos += 8;
-    Ok(i64::from_le_bytes(s.try_into().unwrap()))
-}
-
-fn rbytes<'a>(d: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], SolidError> {
-    let s = d
-        .get(*pos..*pos + n)
-        .ok_or_else(|| SolidError::parse(format!("USDC: unexpected EOF ({n} bytes)")))?;
-    *pos += n;
-    Ok(s)
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn half_to_f64(h: u16) -> f64 {
-    // Simple IEEE 754 half → double conversion
-    let exp = ((h >> 10) & 0x1F) as i32;
-    let mant = (h & 0x3FF) as f64;
-    let sign = if h & 0x8000 != 0 { -1.0f64 } else { 1.0f64 };
-    if exp == 0 {
-        sign * mant * 5.960464477539063e-8 // subnormal
-    } else if exp == 31 {
-        if mant == 0.0 {
-            sign * f64::INFINITY
-        } else {
-            f64::NAN
+        for end in 0..file.len() {
+            assert!(read(&file[..end]).is_err(), "cut at {end}");
         }
-    } else {
-        sign * (1.0 + mant / 1024.0) * (2f64.powi(exp - 15))
+        // Flipping any byte must not panic.
+        for at in 0..file.len() {
+            for bit in [1u8, 0x80, 0xff] {
+                let mut damaged = file.clone();
+                damaged[at] ^= bit;
+                let _ = read(&damaged);
+            }
+        }
     }
-}
 
-fn type_name_str(ty_code: u8, vrep: u64) -> &'static str {
-    let is_array = (vrep & VR_IS_ARRAY) != 0;
-    match (ty_code, is_array) {
-        (TY_BOOL, false) => "bool",
-        (TY_INT, false) => "int",
-        (TY_INT, true) => "int[]",
-        (TY_FLOAT, false) => "float",
-        (TY_FLOAT, true) => "float[]",
-        (TY_DOUBLE, false) => "double",
-        (TY_STRING, false) => "string",
-        (TY_TOKEN, false) => "token",
-        (TY_TOKEN, true) => "token[]",
-        (TY_ASSET, false) => "asset",
-        (TY_VEC2F, false) => "float2",
-        (TY_VEC2F, true) => "texCoord2f[]",
-        (TY_VEC3F, false) => "float3",
-        (TY_VEC3F, true) => "point3f[]",
-        (TY_VEC4F, false) => "float4",
-        (TY_MATRIX4D, false) => "matrix4d",
-        _ => "unknown",
+    #[test]
+    fn damaged_files_are_errors_not_panics() {
+        let mut file = b"PXR-USDC\0\x09\0".to_vec();
+        file.resize(BOOTSTRAP_SIZE, 0);
+        for toc in [0u64, 88, u64::MAX] {
+            file[16..24].copy_from_slice(&toc.to_le_bytes());
+            assert!(read(&file).is_err());
+        }
+        assert!(read(b"PXR-USDC").is_err());
     }
-}
-
-fn val_as_string(v: &UsdValue) -> Option<String> {
-    match v {
-        UsdValue::String(s) | UsdValue::Token(s) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn val_as_f64(v: &UsdValue) -> Option<f64> {
-    match v {
-        UsdValue::Float(f) => Some(*f),
-        UsdValue::Int(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
-// Suppress unused-variable warnings from the `_` prefixed readers
-#[allow(dead_code)]
-fn _ru8_unused(d: &[u8], p: &mut usize) -> Result<u8, SolidError> {
-    ru8(d, p)
-}
-#[allow(dead_code)]
-fn _ru16_unused(d: &[u8], p: &mut usize) -> Result<u16, SolidError> {
-    ru16(d, p)
 }

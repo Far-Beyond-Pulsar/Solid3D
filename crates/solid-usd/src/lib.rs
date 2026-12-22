@@ -13,10 +13,15 @@
 //! | USDA (ASCII USD) | ✅ | ✅ |
 //! | USDC (binary USD) | ✅ | ❌ |
 //! | USDZ (zip container) | ✅ | ❌ |
+//! | **Composition** | | |
+//! | `references`, `payload`, `subLayers`, `inherits` | ✅ | — |
+//! | `PointInstancer`, instanceable prims (shared meshes under nodes) | ✅ | — |
+//! | Variant sets, `specializes` | ❌ (warned) | — |
 //! | **Geometry** | | |
 //! | Positions (`points`) | ✅ | ✅ |
 //! | Normals | ✅ | ✅ |
 //! | UV coords (`primvars:st`) | ✅ | ✅ |
+//! | `doubleSided`, `GeomSubset` materials | ✅ | `doubleSided` |
 //! | Fan-triangulation of quads/n-gons | ✅ | — |
 //! | **Scene graph** | | |
 //! | Xform hierarchy | ✅ | ✅ |
@@ -35,6 +40,14 @@
 //! | **Stage metadata** | | |
 //! | `upAxis`, `metersPerUnit`, `defaultPrim` | ✅ | ✅ |
 //!
+//! ## Referenced files
+//!
+//! Referenced layers are read relative to the layer that names them, from
+//! inside the folder of the loaded file (`LoadOptions::base_dir`, which
+//! `Registry::load_file` fills in). A path that leaves that folder, a missing
+//! file and a reference cycle are errors. Unsupported features are listed in
+//! `scene.metadata.extra["usd.warnings"]`.
+//!
 //! ## Quick start
 //!
 //! ```rust,no_run
@@ -51,8 +64,10 @@
 //! registry.save_file(&scene, "out.usda").unwrap();
 //! ```
 
+pub(crate) mod compose;
 pub(crate) mod convert;
 pub mod document;
+pub(crate) mod import;
 pub(crate) mod lexer;
 pub mod loader;
 pub(crate) mod parser;
