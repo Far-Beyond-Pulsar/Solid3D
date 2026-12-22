@@ -43,6 +43,7 @@ pub fn doc_to_scene_with_assets(
         img_path_to_idx: HashMap::new(),
         tex_count: 0,
         assets,
+        sided_meshes: Vec::new(),
     };
 
     // ── Stage name ────────────────────────────────────────────────────────
@@ -60,7 +61,9 @@ pub fn doc_to_scene_with_assets(
         visit_prim(prim, "/", None, &mut ctx)?;
     }
 
+    let sided = std::mem::take(&mut ctx.sided_meshes);
     let mut scene = ctx.builder.build();
+    apply_double_sided(&mut scene, &sided);
     scene.metadata.source_format = Some("USDA 1.0".into());
     if let Some(axis) = &doc.meta.up_axis {
         scene.metadata.extra.insert(
@@ -80,6 +83,8 @@ struct LoadCtx<'a> {
     img_path_to_idx: HashMap<String, usize>,
     tex_count: usize,
     assets: &'a HashMap<String, (String, Vec<u8>)>,
+    /// Meshes that author `doubleSided`, with its value.
+    sided_meshes: Vec<(usize, bool)>,
 }
 
 // ── Material collection ───────────────────────────────────────────────────────
@@ -209,6 +214,9 @@ fn visit_prim(
     if prim.type_name == "Mesh" {
         if let Some(mesh) = build_mesh(prim, &path, ctx)? {
             let mi = ctx.builder.push_mesh(mesh);
+            if let Some(sided) = attr_bool(prim, "doubleSided") {
+                ctx.sided_meshes.push((mi, sided));
+            }
             ctx.builder.attach_mesh(node_id, mi);
         }
     }
@@ -362,6 +370,76 @@ fn build_mesh(prim: &Prim, path: &str, ctx: &mut LoadCtx) -> Result<Option<Mesh>
 
     let _ = path; // used for context in future extensions
     Ok(Some(mesh))
+}
+
+/// Puts each mesh's authored `doubleSided` on its materials. A mesh that does
+/// not author it keeps what its material says. Meshes sharing a material but
+/// disagreeing get their own copy of it; a double-sided mesh with no material
+/// gets a plain default one, the only place the scene can hold the setting.
+fn apply_double_sided(scene: &mut Scene, authored: &[(usize, bool)]) {
+    if authored.is_empty() {
+        return;
+    }
+    let authored: HashMap<usize, bool> = authored.iter().copied().collect();
+
+    // What the meshes using each material want: [single sided, double sided].
+    let mut wanted = vec![[false; 2]; scene.materials.len()];
+    for (i, mesh) in scene.meshes.iter().enumerate() {
+        for m in mesh.primitives.iter().filter_map(|p| p.material_index) {
+            let sided = authored
+                .get(&i)
+                .copied()
+                .unwrap_or(scene.materials[m].double_sided);
+            wanted[m][usize::from(sided)] = true;
+        }
+    }
+
+    let own: Vec<bool> = scene.materials.iter().map(|m| m.double_sided).collect();
+    for (m, [single, double]) in wanted.iter().enumerate() {
+        if single != double {
+            scene.materials[m].double_sided = *double;
+        }
+    }
+
+    let mut copies: HashMap<usize, usize> = HashMap::new();
+    let mut unbound: Option<usize> = None;
+    for (i, mesh) in scene.meshes.iter_mut().enumerate() {
+        let Some(&sided) = authored.get(&i) else {
+            continue;
+        };
+        for primitive in &mut mesh.primitives {
+            match primitive.material_index {
+                Some(m) if m < own.len() => {
+                    if wanted[m] == [true, true] && sided != own[m] {
+                        let copy = *copies.entry(m).or_insert_with(|| {
+                            let mut material = scene.materials[m].clone();
+                            material.double_sided = sided;
+                            material.name.push_str(if sided {
+                                "_doubleSided"
+                            } else {
+                                "_singleSided"
+                            });
+                            scene.materials.push(material);
+                            scene.materials.len() - 1
+                        });
+                        primitive.material_index = Some(copy);
+                    }
+                }
+                Some(_) => {}
+                None if sided => {
+                    let index = *unbound.get_or_insert_with(|| {
+                        let mut material = Material::new("doubleSided");
+                        material.metallic_factor = 0.0;
+                        material.double_sided = true;
+                        scene.materials.push(material);
+                        scene.materials.len() - 1
+                    });
+                    primitive.material_index = Some(index);
+                }
+                None => {}
+            }
+        }
+    }
 }
 
 // ── Camera ────────────────────────────────────────────────────────────────────
@@ -583,11 +661,6 @@ fn build_material_prim(mat: &Material, idx: usize, scene: &Scene) -> Prim {
         "float",
         UsdValue::Float(mat.metallic_factor as f64),
     ));
-    shader.attributes.push(Attribute::new(
-        "inputs:doubleSided",
-        "bool",
-        UsdValue::Bool(mat.double_sided),
-    ));
 
     // Texture
     if let Some(tex_ref) = &mat.base_color_texture {
@@ -762,6 +835,18 @@ fn write_mesh_attrs(prim: &mut Prim, mesh: &Mesh, scene: &Scene) {
         UsdValue::Token("none".into()),
     ));
 
+    // Double-sidedness is a mesh property in USD.
+    let double_sided = mesh
+        .primitives
+        .iter()
+        .filter_map(|p| p.material_index.and_then(|i| scene.materials.get(i)))
+        .any(|m| m.double_sided);
+    if double_sided {
+        prim.attributes.push(
+            Attribute::new("doubleSided", "bool", UsdValue::Bool(true)).uniform(),
+        );
+    }
+
     // Material binding
     if let Some(mat_idx) = mat_rel {
         if let Some(mat) = scene.materials.get(mat_idx) {
@@ -770,8 +855,11 @@ fn write_mesh_attrs(prim: &mut Prim, mesh: &Mesh, scene: &Scene) {
             } else {
                 mat.name.clone()
             });
-            // Assuming root prim is "Root"
-            let root_name = "Root";
+            let root_name = if scene.name.is_empty() {
+                "Root"
+            } else {
+                &scene.name
+            };
             prim.relationships.push(Relationship {
                 name: "material:binding".into(),
                 target: Some(format!("/{root_name}/{mat_name}")),
@@ -836,6 +924,15 @@ fn attr_as_f32(attr: &Attribute) -> Option<f32> {
     match &attr.value {
         Some(UsdValue::Float(f)) => Some(*f as f32),
         Some(UsdValue::Int(i)) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+/// A `bool` attribute; USDA also writes it as `1` or `0`.
+fn attr_bool(prim: &Prim, name: &str) -> Option<bool> {
+    match prim.attr(name).and_then(|a| a.value.as_ref()) {
+        Some(UsdValue::Bool(v)) => Some(*v),
+        Some(UsdValue::Int(i)) => Some(*i != 0),
         _ => None,
     }
 }
