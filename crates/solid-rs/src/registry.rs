@@ -124,6 +124,13 @@ impl Registry {
 
         let file = std::fs::File::open(path).map_err(SolidError::Io)?;
         let mut reader = std::io::BufReader::new(file);
+        if options.base_dir.is_none() && loader.needs_base_dir() {
+            let options = LoadOptions {
+                base_dir: path.parent().map(Path::to_path_buf),
+                ..options.clone()
+            };
+            return loader.load(&mut reader, &options);
+        }
         loader.load(&mut reader, options)
     }
 

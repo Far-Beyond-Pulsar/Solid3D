@@ -100,6 +100,13 @@ pub trait Loader: Send + Sync + 'static {
     /// loaders can inspect magic bytes, rewind, or jump to offsets.
     fn load(&self, reader: &mut dyn ReadSeek, options: &LoadOptions) -> Result<Scene>;
 
+    /// Whether files of this format name other files next to them, so that
+    /// loading from a path should set [`LoadOptions::base_dir`] to its folder
+    /// when the caller did not.
+    fn needs_base_dir(&self) -> bool {
+        false
+    }
+
     /// Returns static metadata describing the format this loader handles.
     fn format_info(&self) -> &FormatInfo;
 

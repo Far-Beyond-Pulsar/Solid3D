@@ -107,12 +107,20 @@ impl Scene {
 
     /// Returns a shared reference to the node with `id`, or `None`.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.id == id)
+        match self.nodes.get(id.0 as usize) {
+            // Where `SceneBuilder` puts it.
+            Some(node) if node.id == id => Some(node),
+            _ => self.nodes.iter().find(|n| n.id == id),
+        }
     }
 
     /// Returns a mutable reference to the node with `id`, or `None`.
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.nodes.iter_mut().find(|n| n.id == id)
+        let at = match self.nodes.get(id.0 as usize) {
+            Some(node) if node.id == id => id.0 as usize,
+            _ => self.nodes.iter().position(|n| n.id == id)?,
+        };
+        self.nodes.get_mut(at)
     }
 
     // ── Statistics ───────────────────────────────────────────────────────────
