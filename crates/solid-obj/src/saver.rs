@@ -80,7 +80,11 @@ fn write_obj(scene: &Scene, w: &mut dyn Write, options: &SaveOptions) -> Result<
         // ── Vertex pool ───────────────────────────────────────────────────────
         for v in &mesh.vertices {
             let p = v.position;
-            writeln!(w, "v {:.6} {:.6} {:.6}", p.x, p.y, p.z).map_err(SolidError::Io)?;
+            write!(w, "v {:.6} {:.6} {:.6}", p.x, p.y, p.z).map_err(SolidError::Io)?;
+            if let Some(c) = v.colors[0] {
+                write!(w, " {:.6} {:.6} {:.6}", c.x, c.y, c.z).map_err(SolidError::Io)?;
+            }
+            writeln!(w).map_err(SolidError::Io)?;
         }
         writeln!(w).map_err(SolidError::Io)?;
 

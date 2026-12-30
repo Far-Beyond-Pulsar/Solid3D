@@ -10,6 +10,7 @@
 //! | Feature | Load | Save |
 //! |---------|------|------|
 //! | Vertex positions (`v`) | ✅ | ✅ |
+//! | Vertex colours (`v x y z r g b`) | ✅ | ✅ |
 //! | Normals (`vn`) | ✅ | ✅ |
 //! | UV coords (`vt`) | ✅ | ✅ |
 //! | Objects & groups (`o`, `g`) | ✅ | ✅ |

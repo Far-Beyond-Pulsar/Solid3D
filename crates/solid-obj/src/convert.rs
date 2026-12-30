@@ -81,6 +81,9 @@ pub(crate) fn obj_to_scene(obj: &ObjData, mtl: Option<&MtlData>) -> Scene {
                         if let Some(t) = uv {
                             v = v.with_uv(Vec2::new(t[0], t[1]));
                         }
+                        if let Some(Some(c)) = obj.colors.get(pi) {
+                            v = v.with_color(Vec4::new(c[0], c[1], c[2], 1.0));
+                        }
 
                         let idx = vertices.len() as u32;
                         vertices.push(v);

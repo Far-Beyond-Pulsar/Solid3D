@@ -21,6 +21,7 @@
 //! | Positions (`points`) | ✅ | ✅ |
 //! | Normals | ✅ | ✅ |
 //! | UV coords (`primvars:st`) | ✅ | ✅ |
+//! | Vertex colours (`primvars:displayColor`, `displayOpacity`) | ✅ | ❌ |
 //! | `doubleSided`, `GeomSubset` materials | ✅ | `doubleSided` |
 //! | Fan-triangulation of quads/n-gons | ✅ | — |
 //! | **Scene graph** | | |
