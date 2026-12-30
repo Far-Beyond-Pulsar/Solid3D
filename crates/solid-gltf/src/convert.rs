@@ -2,6 +2,7 @@
 
 use crate::buffer;
 use crate::document::*;
+use crate::uri;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use solid_rs::builder::SceneBuilder;
 use solid_rs::geometry::{Primitive, Transform, Vertex};
@@ -46,7 +47,12 @@ pub fn gltf_to_scene(
                     .map_err(|e| SolidError::parse(format!("image base64: {e}")))?;
                 Image::embedded(name, mime, data)
             } else {
-                Image::from_uri(name, uri.clone())
+                // Of a place on another computer only the name says something.
+                let named = match uri::relative_path(uri) {
+                    Some(_) => uri,
+                    None => uri::file_name(uri),
+                };
+                Image::from_uri(name, named)
             }
         } else if let Some(bv_idx) = img.buffer_view {
             if bv_idx >= root.buffer_views.len() {
