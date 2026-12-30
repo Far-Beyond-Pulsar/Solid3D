@@ -48,9 +48,10 @@ pub fn gltf_to_scene(
                 Image::embedded(name, mime, data)
             } else {
                 // Of a place on another computer only the name says something.
-                let named = match uri::relative_path(uri) {
-                    Some(_) => uri,
-                    None => uri::file_name(uri),
+                let uri = uri::decode(uri);
+                let named = match uri::relative_path(&uri) {
+                    Some(_) => &uri,
+                    None => uri::file_name(&uri),
                 };
                 Image::from_uri(name, named)
             }
@@ -671,7 +672,7 @@ pub fn scene_to_gltf(scene: &solid_rs::scene::scene::Scene) -> Result<(GltfRoot,
         let gi = match &img.source {
             ImageSource::Uri(uri) => GltfImage {
                 name: Some(img.name.clone()),
-                uri: Some(uri.clone()),
+                uri: Some(uri::encode(uri)),
                 ..Default::default()
             },
             ImageSource::Embedded { mime_type, data } => {
