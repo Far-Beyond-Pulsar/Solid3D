@@ -1,6 +1,7 @@
 //! Buffer resolution and typed accessor reads.
 
 use crate::document::{component_size, num_components, GltfAccessor, GltfRoot};
+use crate::uri::{decode, path_inside};
 use solid_rs::error::{Result, SolidError};
 use std::path::Path;
 
@@ -26,9 +27,12 @@ pub fn resolve_buffers(
                         .decode(encoded)
                         .map_err(|e| SolidError::parse(format!("base64 decode: {e}")))
                 } else {
-                    let path = base_dir
-                        .map(|d| d.join(uri))
-                        .unwrap_or_else(|| Path::new(uri).to_path_buf());
+                    let path = path_inside(&decode(uri)).ok_or_else(|| {
+                        SolidError::parse(format!(
+                            "glTF buffer {i} is not in the folder of the model: {uri}"
+                        ))
+                    })?;
+                    let path = base_dir.map(|d| d.join(&path)).unwrap_or(path);
                     std::fs::read(&path).map_err(|e| {
                         SolidError::parse(format!("reading buffer {}: {}", path.display(), e))
                     })
