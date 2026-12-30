@@ -49,6 +49,7 @@ pub mod loader;
 mod morph;
 pub mod saver;
 mod skin_weights;
+pub mod uri;
 
 pub use loader::GltfLoader;
 pub use saver::GltfSaver;
