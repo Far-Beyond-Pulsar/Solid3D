@@ -24,6 +24,7 @@
 //! | Lights (area — size) | ✅ | ✅ |
 //! | Skeletal skinning (vertex weights, IBP matrices) | ✅ | ✅ |
 //! | Animation clips (translation, rotation, scale) | ✅ | ✅ |
+//! | Blend shapes and the animation of their weights | ✅ | ❌ |
 //!
 //! ## Quick start
 //!
@@ -43,6 +44,7 @@
 
 pub(crate) mod ascii;
 pub(crate) mod binary;
+pub(crate) mod blend_shapes;
 pub(crate) mod convert;
 pub mod document;
 pub mod loader;

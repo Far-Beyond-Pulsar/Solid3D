@@ -37,7 +37,7 @@
 //! | **Animation** | | |
 //! | Translation / rotation / scale | ✅ | ✅ |
 //! | LINEAR / STEP / CUBICSPLINE | ✅ | ✅ |
-//! | Morph target weight animation | ❌ | ❌ |
+//! | Morph target weight animation | ✅ | ✅ |
 //! | **Lighting** | | |
 //! | KHR_lights_punctual | ✅ | ✅ |
 use solid_rs::traits::format::FormatInfo;
@@ -46,6 +46,7 @@ mod buffer;
 mod convert;
 mod document;
 pub mod loader;
+mod morph;
 pub mod saver;
 mod skin_weights;
 

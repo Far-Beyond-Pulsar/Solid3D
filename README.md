@@ -295,7 +295,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported · — not applicab
 | Translation / rotation / scale keyframes | ✅ | ✅ | Linear interpolation |
 | Euler rotation → quaternion conversion | ✅ | ✅ | XYZ order |
 | Multi-track animation stacks | ✅ | ✅ | One `Animation` per `AnimationStack` |
-| Morph target weights | ❌ | ❌ | |
+| Blend shapes and the animation of their weights | ✅ | ❌ | `BlendShape` deformers; of in-between shapes only the last |
 
 </details>
 
@@ -380,7 +380,7 @@ Legend: ✅ supported · ⚠️ partial · ❌ not supported · — not applicab
 | **Animation** | | | |
 | Translation / rotation / scale samplers | ✅ | ✅ | |
 | LINEAR / STEP / CUBICSPLINE | ✅ | ✅ | |
-| Morph target weights | ✅ | ✅ | POSITION/NORMAL/TANGENT deltas + mesh weights |
+| Morph targets and the animation of their weights | ✅ | ✅ | POSITION/NORMAL/TANGENT deltas, `targetNames`, mesh and node weights |
 | **Lighting** | | | |
 | Cameras attached to nodes | ✅ | ✅ | |
 | `KHR_lights_punctual` (point / spot / directional) | ✅ | ✅ | |
