@@ -29,7 +29,7 @@ homepage      = "https://github.com/Far-Beyond-Pulsar/solid-rs"
 [workspace.dependencies]
 solid-rs   = { path = "crates/solid-rs", version = "0.1.0" }
 solid-native = { path = "crates/solid-native", version = "0.1.0" }
-glam       = "0.27"
+glam       = "0.33"
 thiserror  = "2"
 rayon      = "1"
 flate2     = "1"
