@@ -7,9 +7,9 @@ use solid_rs::builder::SceneBuilder;
 use solid_rs::geometry::{Primitive, Transform, Vertex};
 use solid_rs::scene::{
     AlphaMode, Animation, AnimationChannel, AnimationTarget, Camera, DirectionalLight, Image,
-    ImageSource, Interpolation, Light, LightBase, Material, Mesh, MorphTarget, NodeId,
-    OrthographicCamera, PerspectiveCamera, PointLight, Projection, Skin, SpotLight, Texture,
-    TextureRef, TextureTransform,
+    ImageSource, Interpolation, Light, LightBase, Material, Mesh, NodeId, OrthographicCamera,
+    PerspectiveCamera, PointLight, Projection, Skin, SpotLight, Texture, TextureRef,
+    TextureTransform,
 };
 use solid_rs::{Result, SolidError};
 use std::path::Path;
@@ -360,47 +360,12 @@ pub fn gltf_to_scene(
             mesh.primitives.push(solid_prim);
         }
 
-        // --- Morph targets (second pass over primitives, concatenating per-prim deltas) ---
-        let n_targets = gmesh
-            .primitives
-            .iter()
-            .map(|p| p.targets.len())
-            .max()
-            .unwrap_or(0);
-        if n_targets > 0 {
-            let mut morph_targets: Vec<MorphTarget> = (0..n_targets)
-                .map(|i| MorphTarget {
-                    name: format!("target_{i}"),
-                    ..Default::default()
-                })
-                .collect();
-            for prim in &gmesh.primitives {
-                for (ti, tgt_map) in prim.targets.iter().enumerate() {
-                    if ti >= morph_targets.len() {
-                        break;
-                    }
-                    if let Some(&pos_idx) = tgt_map.get("POSITION") {
-                        let flat = buffer::read_f32(root, &buffers, pos_idx)?;
-                        morph_targets[ti]
-                            .position_deltas
-                            .extend(flat.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])));
-                    }
-                    if let Some(&nor_idx) = tgt_map.get("NORMAL") {
-                        let flat = buffer::read_f32(root, &buffers, nor_idx)?;
-                        morph_targets[ti]
-                            .normal_deltas
-                            .extend(flat.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])));
-                    }
-                    if let Some(&tan_idx) = tgt_map.get("TANGENT") {
-                        let flat = buffer::read_f32(root, &buffers, tan_idx)?;
-                        morph_targets[ti]
-                            .tangent_deltas
-                            .extend(flat.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])));
-                    }
-                }
-            }
-            mesh.morph_targets = morph_targets;
-            mesh.morph_weights = gmesh.weights.clone();
+        mesh.morph_targets = crate::morph::read_targets(root, &buffers, gmesh)?;
+        if !mesh.morph_targets.is_empty() {
+            // A node's own weights win over its mesh's; a mesh has one set here.
+            let node = root.nodes.iter().find(|n| n.mesh == Some(mesh_index));
+            let weights = node.map(|n| &n.weights).filter(|w| !w.is_empty());
+            mesh.morph_weights = weights.unwrap_or(&gmesh.weights).clone();
         }
 
         if reduced_vertices > 0 {
@@ -553,10 +518,23 @@ pub fn gltf_to_scene(
                 "translation" => AnimationTarget::Translation(node_id),
                 "rotation" => AnimationTarget::Rotation(node_id),
                 "scale" => AnimationTarget::Scale(node_id),
-                "weights" => AnimationTarget::MorphWeight {
-                    node_id,
-                    target_index: 0,
-                },
+                "weights" => {
+                    let mesh = root.nodes[target_gi].mesh.and_then(|m| root.meshes.get(m));
+                    let targets = mesh.map_or(0, crate::morph::target_count);
+                    if targets == 0 {
+                        continue;
+                    }
+                    let channels =
+                        crate::morph::split_weights(node_id, targets, interpolation, times, values)
+                            .ok_or_else(|| {
+                                SolidError::parse(format!(
+                                    "glTF: animation '{}' has the wrong number of morph weights",
+                                    anim.name
+                                ))
+                            })?;
+                    anim.channels.extend(channels);
+                    continue;
+                }
                 _ => continue,
             };
             anim.channels.push(AnimationChannel {
@@ -1064,6 +1042,7 @@ pub fn scene_to_gltf(scene: &solid_rs::scene::scene::Scene) -> Result<(GltfRoot,
                 material: prim.material_index,
                 mode: None,
                 targets: targets_vec,
+                extras: None,
             });
         }
 
@@ -1075,6 +1054,7 @@ pub fn scene_to_gltf(scene: &solid_rs::scene::scene::Scene) -> Result<(GltfRoot,
             },
             primitives: gprims,
             weights: mesh.morph_weights.clone(),
+            extras: crate::morph::target_names(mesh),
         });
     }
 
@@ -1228,7 +1208,11 @@ pub fn scene_to_gltf(scene: &solid_rs::scene::scene::Scene) -> Result<(GltfRoot,
             },
             ..Default::default()
         };
-        for ch in &anim.channels {
+        let merged = crate::morph::merge_weights(scene, anim);
+        let is_weight =
+            |ch: &&AnimationChannel| matches!(ch.target, AnimationTarget::MorphWeight { .. });
+        let others = anim.channels.iter().filter(|ch| !is_weight(ch));
+        for ch in others.chain(&merged) {
             // Times accessor (SCALAR FLOAT)
             let times_off = bin.len();
             for &t in &ch.times {

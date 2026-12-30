@@ -8,11 +8,13 @@
 //! * Model nodes → `Node` with transform extracted from `Properties70`
 //! * Material nodes → `Material` with PBR properties
 //! * Texture nodes → `Texture` + backing `Image`
+//! * `BlendShape` deformers → morph targets, and the animation of their weights
 //! * NodeAttribute nodes → `Camera` or `Light` attached via OO connections
 //! * OO/OP connections wiring the object graph together
 
 use std::collections::HashMap;
 
+use crate::blend_shapes::{BlendShapes, GeometryTargets};
 use crate::node_transform::NodeFrame;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
@@ -21,11 +23,11 @@ use solid_rs::extensions::Extensions;
 use solid_rs::geometry::{Primitive, SkinWeights, Vertex, MAX_COLOR_CHANNELS, MAX_UV_CHANNELS};
 use solid_rs::scene::camera::{OrthographicCamera, PerspectiveCamera, Projection};
 use solid_rs::scene::light::{AreaLight, DirectionalLight, LightBase, PointLight, SpotLight};
-use solid_rs::scene::{Hidden, Scene};
 use solid_rs::scene::{
     AlphaMode, Animation, AnimationChannel, AnimationTarget, Camera, Image, ImageSource,
     Interpolation, Light, Material, Mesh, NodeId, Skin, Texture, TextureRef, TextureTransform,
 };
+use solid_rs::scene::{Hidden, Scene};
 use solid_rs::Result;
 
 use crate::document::{FbxDocument, FbxNode, FbxProperty};
@@ -153,6 +155,7 @@ struct Converter<'d> {
     anim_layer_fbx: HashMap<i64, usize>,
     curve_node_fbx: HashMap<i64, usize>,
     curve_fbx: HashMap<i64, usize>,
+    blend_shapes: BlendShapes,
 
     // Pass-1b connections (src_id, dst_id[, property_name])
     oo_conns: Vec<(i64, i64)>,
@@ -187,6 +190,7 @@ impl<'d> Converter<'d> {
             anim_layer_fbx: HashMap::new(),
             curve_node_fbx: HashMap::new(),
             curve_fbx: HashMap::new(),
+            blend_shapes: BlendShapes::default(),
             oo_conns: Vec::new(),
             op_conns: Vec::new(),
         }
@@ -197,6 +201,9 @@ impl<'d> Converter<'d> {
         if let Some(objects) = self.doc.find("Objects") {
             for child in &objects.children {
                 match child.name.as_str() {
+                    "Geometry" if child.object_class() == Some("Shape") => {
+                        self.blend_shapes.read_shape(child)
+                    }
                     "Geometry" => self.extract_geometry(child)?,
                     "Material" => self.extract_material(child),
                     "Texture" => self.extract_texture(child),
@@ -429,6 +436,9 @@ impl<'d> Converter<'d> {
         }
 
         let mut geom_scene_idxs: Vec<usize> = vec![usize::MAX; self.geoms.len()];
+        // Of each blend shape channel, the geometry and morph target it moves
+        // and its weight at full.
+        let mut channel_targets: HashMap<i64, (i64, usize, f32)> = HashMap::new();
         for (ri, raw) in self.geoms.iter().enumerate() {
             let model_id = geom_to_model.get(&raw.fbx_id).copied();
             let model_mats: Vec<i64> = model_id
@@ -438,6 +448,21 @@ impl<'d> Converter<'d> {
 
             let mut mesh = Mesh::new(&raw.name);
             mesh.vertices = raw.vertices.clone();
+            let GeometryTargets {
+                targets,
+                weights,
+                channels,
+            } = self.blend_shapes.targets(
+                raw.fbx_id,
+                raw.num_unique_verts,
+                &raw.orig_vert_indices,
+                &self.oo_conns,
+            );
+            mesh.morph_targets = targets;
+            mesh.morph_weights = weights;
+            for (target, (channel, full)) in channels.into_iter().enumerate() {
+                channel_targets.insert(channel, (raw.fbx_id, target, full));
+            }
 
             if raw.mat_mapping_all_same || raw.poly_mat_indices.is_empty() {
                 // Single primitive with first material
@@ -628,6 +653,7 @@ impl<'d> Converter<'d> {
         let mut curve_node_to_layer: HashMap<i64, i64> = HashMap::new();
         let mut curve_node_to_model_prop: HashMap<i64, (i64, String)> = HashMap::new();
         let mut curve_to_node_axis: HashMap<i64, (i64, String)> = HashMap::new();
+        let mut curve_node_to_channel: HashMap<i64, i64> = HashMap::new();
 
         for &(src_id, dst_id) in &self.oo_conns {
             if self.anim_layer_fbx.contains_key(&src_id)
@@ -648,11 +674,15 @@ impl<'d> Converter<'d> {
                     }
                     _ => {}
                 }
+            } else if self.curve_node_fbx.contains_key(src_id)
+                && self.blend_shapes.is_channel(*dst_id)
+            {
+                curve_node_to_channel.insert(*src_id, *dst_id);
             } else if self.curve_fbx.contains_key(src_id)
                 && self.curve_node_fbx.contains_key(dst_id)
             {
                 match prop.as_str() {
-                    "d|X" | "d|Y" | "d|Z" => {
+                    "d|X" | "d|Y" | "d|Z" | "d|DeformPercent" => {
                         curve_to_node_axis.insert(*src_id, (*dst_id, prop.clone()));
                     }
                     _ => {}
@@ -686,6 +716,31 @@ impl<'d> Converter<'d> {
                 .clone();
 
             for curve_node_id in curve_node_ids {
+                if let Some(channel) = curve_node_to_channel.get(&curve_node_id) {
+                    let curve =
+                        node_axis_to_curve.get(&(curve_node_id, "d|DeformPercent".to_string()));
+                    let (times, values) = lookup_curve(&self.curve_fbx, &self.curves, curve);
+                    let Some(&(geometry, target_index, full)) = channel_targets.get(channel) else {
+                        continue;
+                    };
+                    if times.is_empty() || times.len() != values.len() {
+                        continue;
+                    }
+                    for (model, &node_id) in &created_nodes {
+                        if model_to_geom.get(model) == Some(&geometry) {
+                            animation.channels.push(AnimationChannel {
+                                target: AnimationTarget::MorphWeight {
+                                    node_id,
+                                    target_index,
+                                },
+                                interpolation: Interpolation::Linear,
+                                times: times.to_vec(),
+                                values: values.iter().map(|v| v / full).collect(),
+                            });
+                        }
+                    }
+                    continue;
+                }
                 let (model_fbx_id, prop_name) = match curve_node_to_model_prop.get(&curve_node_id) {
                     Some(v) => (v.0, v.1.clone()),
                     None => continue,
@@ -1280,6 +1335,8 @@ impl<'d> Converter<'d> {
         let sub_type = node.object_class().unwrap_or("");
 
         match sub_type {
+            "BlendShape" => self.blend_shapes.read_deformer(node),
+            "BlendShapeChannel" => self.blend_shapes.read_channel(node),
             "Skin" => {
                 let idx = self.skins.len();
                 self.skin_fbx.insert(id, idx);

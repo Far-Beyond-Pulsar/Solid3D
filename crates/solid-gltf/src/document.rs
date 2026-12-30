@@ -75,6 +75,9 @@ pub struct GltfMesh {
     pub name: Option<String>,
     pub primitives: Vec<GltfPrimitive>,
     pub weights: Vec<f32>,
+    /// `targetNames` names the morph targets (the convention every exporter follows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extras: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -85,6 +88,9 @@ pub struct GltfPrimitive {
     pub material: Option<usize>,
     pub mode: Option<u32>,
     pub targets: Vec<HashMap<String, usize>>,
+    /// Some exporters put `targetNames` here instead of on the mesh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extras: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
