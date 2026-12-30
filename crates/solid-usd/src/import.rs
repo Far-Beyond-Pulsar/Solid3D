@@ -843,6 +843,17 @@ impl Importer {
         let uvs = ["primvars:st", "primvars:UVMap", "primvars:uv"]
             .iter()
             .find_map(|name| Uvs::new(prim, name, &sizes));
+        let vec3s = |name: &str| {
+            Primvar::new(prim, name, &sizes, |v| match v {
+                UsdValue::Vec3fArray(a) => Some(a.as_slice()),
+                _ => None,
+            })
+        };
+        let colors = vec3s("primvars:displayColor");
+        let opacities = Primvar::new(prim, "primvars:displayOpacity", &sizes, |v| match v {
+            UsdValue::FloatArray(a) => Some(a.as_slice()),
+            _ => None,
+        });
         let left_handed = token(prim, "orientation") == Some("leftHanded");
 
         let mut mesh = Mesh::new(name);
@@ -876,6 +887,11 @@ impl Importer {
                     }
                     if let Some(uvs) = &uvs {
                         v.uvs[0] = uvs.get(corner, point, face);
+                    }
+                    if let Some(color) = colors.as_ref().and_then(|c| c.get(corner, point, face)) {
+                        let opacity = opacities.as_ref().and_then(|o| o.get(corner, point, face));
+                        let opacity = opacity.map_or(1.0, |o| *o as f32);
+                        v.colors[0] = Some(vec3(*color).extend(opacity));
                     }
                     indices[face_slot[face]].push(mesh.vertices.len() as u32);
                     mesh.vertices.push(v);

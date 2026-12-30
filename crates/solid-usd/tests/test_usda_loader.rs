@@ -180,3 +180,34 @@ fn loader_rejects_binary_usdc() {
     );
     assert!(result.is_err(), "binary USDC should be rejected");
 }
+
+// ── Vertex colours ────────────────────────────────────────────────────────────
+
+#[test]
+fn loader_reads_display_colour_and_opacity() {
+    let load = |primvars: &str| {
+        let usda = format!(
+            r#"#usda 1.0
+def Mesh "Tri" {{
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    {primvars}
+}}
+"#
+        );
+        let scene = UsdLoader
+            .load(&mut Cursor::new(usda.as_bytes()), &LoadOptions::default())
+            .expect("USDA must load");
+        scene.meshes[0].vertices.iter().map(|v| v.colors[0]).collect::<Vec<_>>()
+    };
+    let a_vertex = load(
+        "color3f[] primvars:displayColor = [(1, 0, 0), (0, 0.5, 0), (0, 0, 1)] (interpolation = \"vertex\")
+    float[] primvars:displayOpacity = [0.5] (interpolation = \"constant\")",
+    );
+    assert_eq!(a_vertex[1], Some(glam::Vec4::new(0.0, 0.5, 0.0, 0.5)));
+    assert_eq!(a_vertex[2], Some(glam::Vec4::new(0.0, 0.0, 1.0, 0.5)));
+    let whole = load("color3f[] primvars:displayColor = [(0.25, 0.5, 1)]");
+    assert_eq!(whole, [Some(glam::Vec4::new(0.25, 0.5, 1.0, 1.0)); 3]);
+    assert_eq!(load(""), [None; 3]);
+}

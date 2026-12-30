@@ -307,3 +307,39 @@ fn supported_extensions_required_is_accepted() {
     );
     load_bytes(&make_glb(&json, &base_bin())).expect("supported required extension should load");
 }
+
+/// Four vertices of three floats are twelve, a multiple of four too: the
+/// accessor's type says how many a colour has, not the length.
+#[test]
+fn rgb_colours_of_four_vertices_stay_rgb() {
+    let colors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.25, 0.5, 0.75]];
+    let mut bin = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
+    bin.extend(f32s(colors.as_flattened()));
+    bin.extend(u32s(&[0, 1, 2, 0, 2, 3]));
+    let json = r#"{
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": 120 }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0,  "byteLength": 48 },
+            { "buffer": 0, "byteOffset": 48, "byteLength": 48 },
+            { "buffer": 0, "byteOffset": 96, "byteLength": 24 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+              "min": [0,0,0], "max": [1,1,0] },
+            { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5125, "count": 6, "type": "SCALAR" }
+        ],
+        "meshes": [{ "primitives": [{
+            "attributes": { "POSITION": 0, "COLOR_0": 1 }, "indices": 2 }] }],
+        "nodes": [{ "mesh": 0 }],
+        "scenes": [{ "nodes": [0] }],
+        "scene": 0
+    }"#;
+    let scene = load_bytes(&make_glb(json, &bin)).unwrap();
+    let vertices = &scene.meshes[0].vertices;
+    assert_eq!(vertices.len(), 4);
+    for (vertex, [r, g, b]) in vertices.iter().zip(colors) {
+        assert_eq!(vertex.colors[0], Some(glam::Vec4::new(r, g, b, 1.0)));
+    }
+}

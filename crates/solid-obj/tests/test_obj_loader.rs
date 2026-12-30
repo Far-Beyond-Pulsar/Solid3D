@@ -384,3 +384,23 @@ fn loader_rejects_completely_invalid() {
     let result = ObjLoader.load(&mut cursor, &LoadOptions::default());
     assert!(result.is_err(), "invalid UTF-8 should return an error");
 }
+
+// ── Vertex colours ────────────────────────────────────────────────────────────
+
+#[test]
+fn loader_reads_colours_behind_positions_and_not_a_weight() {
+    let scene = load_obj_str(
+        "v 0 0 0\nv 1 0 0 0.25 0.5 1.0\nv 0 1 0 1.0\nf 1 2 3\n",
+    );
+    let colors: Vec<_> = scene.meshes[0].vertices.iter().map(|v| v.colors[0]).collect();
+    // The third position's fourth number is its weight.
+    assert_eq!(colors, [None, Some(glam::Vec4::new(0.25, 0.5, 1.0, 1.0)), None]);
+
+    let mut saved = Vec::new();
+    solid_obj::ObjSaver
+        .save(&scene, &mut saved, &SaveOptions::default())
+        .unwrap();
+    let again = load_obj_str(std::str::from_utf8(&saved).unwrap());
+    let kept: Vec<_> = again.meshes[0].vertices.iter().map(|v| v.colors[0]).collect();
+    assert_eq!(kept, colors);
+}

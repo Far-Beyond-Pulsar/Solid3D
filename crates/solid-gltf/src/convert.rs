@@ -247,7 +247,9 @@ pub fn gltf_to_scene(
 
             let colors: Vec<Vec4> = if let Some(&idx) = prim.attributes.get("COLOR_0") {
                 let flat = buffer::read_f32(root, &buffers, idx)?;
-                if flat.len() % 4 == 0 {
+                // Four colours of three floats are a multiple of four floats
+                // too, so the length does not tell the type.
+                if root.accessors[idx].type_ == "VEC4" {
                     flat.chunks_exact(4)
                         .map(|c| Vec4::new(c[0], c[1], c[2], c[3]))
                         .collect()

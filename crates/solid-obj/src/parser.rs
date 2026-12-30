@@ -14,6 +14,9 @@ use solid_rs::SolidError;
 pub(crate) struct ObjData {
     /// Source positions   (`v`)
     pub positions: Vec<[f32; 3]>,
+    /// The colour each position carries (`v x y z r g b`), as long as
+    /// `positions`; empty when no position has one.
+    pub colors: Vec<Option<[f32; 3]>>,
     /// Source normals      (`vn`)
     pub normals: Vec<[f32; 3]>,
     /// Source UV coords    (`vt`)
@@ -140,6 +143,11 @@ pub(crate) fn parse_obj(src: &str) -> Result<ObjData, SolidError> {
         match keyword.as_str() {
             "v" => {
                 if let Some(p) = parse_vec3(rest) {
+                    let color = parse_vertex_color(rest);
+                    if color.is_some() || !data.colors.is_empty() {
+                        data.colors.resize(data.positions.len(), None);
+                        data.colors.push(color);
+                    }
                     data.positions.push(p);
                 }
             }
@@ -334,6 +342,14 @@ fn parse_vec3(s: &str) -> Option<[f32; 3]> {
     let y = it.next()?.parse().ok()?;
     let z = it.next()?.parse().ok()?;
     Some([x, y, z])
+}
+
+/// The colour of a `v` line: the widespread `v x y z r g b` extension. Four
+/// numbers are a position and its weight.
+fn parse_vertex_color(s: &str) -> Option<[f32; 3]> {
+    let mut it = s.split_whitespace().skip(3).map(str::parse::<f32>);
+    let mut next = || it.next()?.ok();
+    Some([next()?, next()?, next()?])
 }
 
 fn parse_vec2(s: &str) -> Option<[f32; 2]> {
