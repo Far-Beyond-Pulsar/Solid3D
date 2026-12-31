@@ -27,6 +27,27 @@ def Xform "Root" {}
     assert!(up.is_some(), "upAxis should be in scene metadata");
 }
 
+#[test]
+fn loader_reads_meters_per_unit_only_when_stated() {
+    let read = |src: &str| {
+        let scene = load_usda(src);
+        scene
+            .metadata
+            .extra
+            .get("metersPerUnit")
+            .and_then(|value| value.as_float())
+    };
+    let stated = r#"#usda 1.0
+( metersPerUnit = 0.01 )
+def Xform "Root" {}
+"#;
+    assert_eq!(read(stated), Some(0.01));
+    let silent = r#"#usda 1.0
+def Xform "Root" {}
+"#;
+    assert_eq!(read(silent), None);
+}
+
 // ── Mesh geometry ─────────────────────────────────────────────────────────────
 
 const TRIANGLE_USDA: &str = r#"#usda 1.0

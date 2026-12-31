@@ -182,6 +182,13 @@ pub fn stage_to_scene(stage: Stage) -> Result<Scene, SolidError> {
             .extra
             .insert("upAxis".into(), Value::String(axis.clone()));
     }
+    // The points stay in the stage's units; the caller applies this.
+    if let Some(meters) = meta.meters_per_unit {
+        scene
+            .metadata
+            .extra
+            .insert("metersPerUnit".into(), Value::Float(meters));
+    }
     importer.warnings.append(&mut importer.stage.warnings);
     if !importer.warnings.is_empty() {
         let text = importer.warnings.into_iter().collect::<Vec<_>>().join("; ");
