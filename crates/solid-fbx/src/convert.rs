@@ -196,6 +196,23 @@ impl<'d> Converter<'d> {
         }
     }
 
+    /// `UnitScaleFactor` is how many centimetres one unit of the file is, given
+    /// here in metres.
+    fn metres_per_unit(&self) -> Option<f64> {
+        let centimetres = self
+            .doc
+            .find("GlobalSettings")?
+            .child("Properties70")?
+            .children_named("P")
+            .find(|p| {
+                p.properties.first().and_then(FbxProperty::as_str) == Some("UnitScaleFactor")
+            })?
+            .properties
+            .get(4)
+            .and_then(FbxProperty::as_f64)?;
+        (centimetres.is_finite() && centimetres > 0.0).then_some(centimetres / 100.0)
+    }
+
     fn run(&mut self) -> Result<Scene> {
         // ── Pass 1: extract objects ───────────────────────────────────────────
         if let Some(objects) = self.doc.find("Objects") {
@@ -819,6 +836,13 @@ impl<'d> Converter<'d> {
         }
 
         let mut scene = b.build();
+        // The name a USD stage's unit goes by. The points are not rescaled.
+        if let Some(metres) = self.metres_per_unit() {
+            scene
+                .metadata
+                .extra
+                .insert("metersPerUnit".into(), metres.into());
+        }
         for (fbx_id, &node_id) in &created_nodes {
             if self.models[self.model_fbx[fbx_id]].hidden {
                 if let Some(node) = scene.node_mut(node_id) {

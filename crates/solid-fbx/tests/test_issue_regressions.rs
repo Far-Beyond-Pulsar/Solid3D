@@ -759,3 +759,23 @@ fn a_whole_tile_shift_is_no_placement() {
     assert_eq!(placed_texture([0.0, -1.0], [1.0, 1.0]), None);
     assert_eq!(placed_texture([0.0, 0.0], [1.0, 1.0]), None);
 }
+
+#[test]
+fn the_file_unit_is_kept_in_metres_only_when_stated() {
+    let stated = load_ascii(
+        r#"; FBX 7.4.0 project file
+GlobalSettings:  {
+    Properties70:  {
+        P: "UnitScaleFactor", "double", "Number", "",2.54
+    }
+}
+"#,
+    );
+    let solid_rs::value::Value::Float(metres) = stated.metadata.extra["metersPerUnit"] else {
+        panic!("not a number");
+    };
+    assert!((metres - 0.0254).abs() < 1e-7);
+
+    let silent = load_ascii("; FBX 7.4.0 project file\n");
+    assert!(!silent.metadata.extra.contains_key("metersPerUnit"));
+}
