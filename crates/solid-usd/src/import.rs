@@ -24,6 +24,7 @@ use solid_rs::{
 
 use crate::compose::{join, Composed, Site, Stage};
 use crate::document::{Specifier, UsdValue};
+use crate::skel::{self, Clip, Influences, Joints, PrimId, Rigged};
 
 /// Most nodes a stage may expand to. Instances are nodes; meshes are shared.
 const MAX_NODES: usize = 2_000_000;
@@ -47,13 +48,23 @@ struct Tpl {
     light: Option<usize>,
     hidden: bool,
     children: Vec<Rc<Tpl>>,
+    /// The skeleton this node is, with its animation.
+    skeleton: Option<(PrimId, Rc<Joints>, Option<Rc<Clip>>)>,
+    /// The joint of the skeleton above that this node is.
+    joint: Option<usize>,
+    /// The skeleton that deforms this node's mesh.
+    skin: Option<PrimId>,
     /// Nodes in this subtree.
     nodes: usize,
 }
 
 impl Tpl {
     fn is_group(&self) -> bool {
-        self.mesh.is_none() && self.camera.is_none() && self.light.is_none()
+        self.mesh.is_none()
+            && self.camera.is_none()
+            && self.light.is_none()
+            && self.skeleton.is_none()
+            && self.joint.is_none()
     }
 
     /// Takes the place of an only child that adds no transform of its own.
@@ -64,13 +75,18 @@ impl Tpl {
         let [only] = self.children.as_slice() else {
             return;
         };
-        if !only.transform.is_identity() || only.hidden {
+        if !only.transform.is_identity()
+            || only.hidden
+            || only.skeleton.is_some()
+            || only.joint.is_some()
+        {
             return;
         }
         let only = only.clone();
         self.mesh = only.mesh;
         self.camera = only.camera;
         self.light = only.light;
+        self.skin = only.skin.clone();
         self.children = only.children.clone();
     }
 
@@ -85,6 +101,13 @@ impl Tpl {
         }
         Ok(nodes)
     }
+}
+
+/// The `skel:` bindings a prim has, its own or from above.
+#[derive(Clone, Default)]
+struct SkelBinding {
+    skeleton: Option<At>,
+    animation: Option<At>,
 }
 
 /// A prim by the layer stack whose namespace names it, and its path there.
@@ -103,12 +126,19 @@ impl At {
     }
 }
 
+/// A mesh's opinions, its materials and the skeleton it is bound to.
+type MeshKey = (Key, Vec<Option<usize>>, Option<PrimId>);
+
 struct Importer {
     stage: Stage,
     builder: SceneBuilder,
     materials: HashMap<Key, usize>,
     images: HashMap<String, usize>,
-    meshes: HashMap<(Key, Vec<Option<usize>>), Option<usize>>,
+    /// With whether the mesh is skinned.
+    meshes: HashMap<MeshKey, (Option<usize>, bool)>,
+    skeletons: HashMap<PrimId, Option<Rc<Joints>>>,
+    clips: HashMap<PrimId, Option<Rc<Clip>>>,
+    time_codes_per_second: f64,
     cameras: HashMap<Key, usize>,
     lights: HashMap<Key, usize>,
     prototypes: HashMap<(usize, String, Option<usize>), Rc<Tpl>>,
@@ -135,6 +165,12 @@ pub fn stage_to_scene(stage: Stage) -> Result<Scene, SolidError> {
         materials: HashMap::new(),
         images: HashMap::new(),
         meshes: HashMap::new(),
+        skeletons: HashMap::new(),
+        clips: HashMap::new(),
+        time_codes_per_second: meta
+            .time_codes_per_second
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(24.0),
         cameras: HashMap::new(),
         lights: HashMap::new(),
         prototypes: HashMap::new(),
@@ -152,7 +188,9 @@ pub fn stage_to_scene(stage: Stage) -> Result<Scene, SolidError> {
 
     let mut roots = Vec::new();
     for name in importer.stage.prim(0, "/")?.child_names() {
-        if let Some(tpl) = importer.build(&root.child(&name), None, false, 0)? {
+        if let Some(tpl) =
+            importer.build(&root.child(&name), None, &SkelBinding::default(), false, 0)?
+        {
             roots.push(tpl);
         }
     }
@@ -163,18 +201,19 @@ pub fn stage_to_scene(stage: Stage) -> Result<Scene, SolidError> {
         )));
     }
 
-    let mut hidden = Vec::new();
+    let mut out = Emitted::default();
     for tpl in &roots {
-        emit(&mut importer.builder, tpl, None, &mut hidden);
+        emit(&mut importer.builder, tpl, None, Mat4::IDENTITY, &mut out);
     }
 
     let mut scene = importer.builder.build();
-    for id in hidden {
+    for id in std::mem::take(&mut out.hidden) {
         if let Some(node) = scene.node_mut(id) {
             node.extensions.insert(Hidden);
         }
     }
     apply_double_sided(&mut scene, &importer.sided_meshes);
+    out.rigged.apply(&mut scene)?;
     scene.metadata.source_format = Some("USDA 1.0".into());
     if let Some(axis) = &meta.up_axis {
         scene
@@ -200,7 +239,24 @@ pub fn stage_to_scene(stage: Stage) -> Result<Scene, SolidError> {
     Ok(scene)
 }
 
-fn emit(builder: &mut SceneBuilder, tpl: &Tpl, parent: Option<NodeId>, hidden: &mut Vec<NodeId>) {
+/// What emitting the nodes finds, by the nodes made.
+#[derive(Default)]
+struct Emitted {
+    hidden: Vec<NodeId>,
+    rigged: Rigged,
+    /// The nodes from the root down to the one being emitted.
+    chain: Vec<NodeId>,
+    /// The skeleton whose joints are being emitted.
+    skeleton: Option<usize>,
+}
+
+fn emit(
+    builder: &mut SceneBuilder,
+    tpl: &Tpl,
+    parent: Option<NodeId>,
+    parent_world: Mat4,
+    out: &mut Emitted,
+) {
     let id = match parent {
         None => builder.add_root_node(tpl.name.clone()),
         Some(p) => builder.add_child_node(p, tpl.name.clone()),
@@ -216,11 +272,76 @@ fn emit(builder: &mut SceneBuilder, tpl: &Tpl, parent: Option<NodeId>, hidden: &
         builder.attach_light(id, light);
     }
     if tpl.hidden {
-        hidden.push(id);
+        out.hidden.push(id);
+    }
+    let t = &tpl.transform;
+    let world =
+        parent_world * Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation);
+    out.chain.push(id);
+    if let (Some(joint), Some(skeleton)) = (tpl.joint, out.skeleton) {
+        out.rigged.skeletons[skeleton].joint_nodes[joint] = Some(id);
+    }
+    if let Some(skeleton) = &tpl.skin {
+        out.rigged.meshes.push(skel::Bound {
+            skeleton: skeleton.clone(),
+            node: id,
+            chain: out.chain.clone(),
+            parent_world,
+        });
+    }
+    let outer = out.skeleton;
+    if let Some((skeleton, joints, clip)) = &tpl.skeleton {
+        out.skeleton = Some(out.rigged.skeletons.len());
+        out.rigged.skeletons.push(skel::Placed {
+            id: skeleton.clone(),
+            node: id,
+            chain: out.chain.clone(),
+            world,
+            joints: joints.clone(),
+            clip: clip.clone(),
+            joint_nodes: vec![None; joints.paths.len()],
+        });
     }
     for child in &tpl.children {
-        emit(builder, child, Some(id), hidden);
+        emit(builder, child, Some(id), world, out);
     }
+    out.skeleton = outer;
+    out.chain.pop();
+}
+
+/// A node for each joint, under their parents.
+fn joint_nodes(joints: &Joints) -> Result<Vec<Rc<Tpl>>, SolidError> {
+    let count = joints.paths.len();
+    let mut below: Vec<Vec<Rc<Tpl>>> = vec![Vec::new(); count];
+    let mut roots = Vec::new();
+    // Deepest first, so a joint's children are made before it; backwards
+    // within a depth, to be turned round again.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&i| (joints.depth[i], i));
+    for &i in order.iter().rev() {
+        let mut children = std::mem::take(&mut below[i]);
+        children.reverse();
+        let nodes = Tpl::count(&children)?;
+        let tpl = Rc::new(Tpl {
+            name: joints.names[i].clone(),
+            transform: decompose(joints.rest[i]),
+            mesh: None,
+            camera: None,
+            light: None,
+            hidden: false,
+            children,
+            skeleton: None,
+            joint: Some(i),
+            skin: None,
+            nodes,
+        });
+        match joints.parents[i] {
+            Some(p) => below[p].push(tpl),
+            None => roots.push(tpl),
+        }
+    }
+    roots.reverse();
+    Ok(roots)
 }
 
 impl Importer {
@@ -248,6 +369,7 @@ impl Importer {
         &mut self,
         at: &At,
         binding: Option<usize>,
+        skel: &SkelBinding,
         prototype: bool,
         depth: usize,
     ) -> Result<Option<Rc<Tpl>>, SolidError> {
@@ -272,9 +394,12 @@ impl Importer {
         for arc in prim.unsupported() {
             self.warnings.insert(format!("{arc} are not composed"));
         }
-        if matches!(kind.as_str(), "Skeleton" | "SkelAnimation") {
+        if kind == "BlendShape" || !prim.targets("skel:blendShapeTargets").is_empty() {
+            self.warnings.insert("blend shapes are not read".into());
+        }
+        if token(&prim, "primvars:skel:skinningMethod").is_some_and(|m| m != "classicLinear") {
             self.warnings
-                .insert("skeletons and their animations are not read".into());
+                .insert("dual quaternion skinning is read as linear".into());
         }
 
         // Counted before the subtree, so a stage that multiplies itself
@@ -293,12 +418,28 @@ impl Importer {
             && (token(&prim, "visibility") == Some("invisible")
                 || token(&prim, "purpose") == Some("guide"));
         let binding = self.binding(&prim)?.or(binding);
+        let mut skel = skel.clone();
+        if let Some(found) = self.related(&prim, "skel:skeleton", "Skeleton")? {
+            skel.skeleton = Some(found);
+        }
+        if let Some(found) = self.related(&prim, "skel:animationSource", "SkelAnimation")? {
+            skel.animation = Some(found);
+        }
 
         let mut mesh = None;
+        let mut skin = None;
         let mut camera = None;
         let mut light = None;
         if kind == "Mesh" {
-            mesh = self.mesh(at, &prim, binding)?;
+            let skeleton = match &skel.skeleton {
+                Some(found) => self
+                    .joints(found)?
+                    .map(|joints| ((found.stack, found.path.clone()), joints)),
+                None => None,
+            };
+            let (made, skinned) = self.mesh(at, &prim, binding, skeleton.as_ref())?;
+            mesh = made;
+            skin = skeleton.filter(|_| skinned).map(|(id, _)| id);
         } else if kind == "Camera" {
             let key = opinions(&prim);
             camera = Some(match self.cameras.get(&key) {
@@ -321,18 +462,34 @@ impl Importer {
             });
         }
 
-        let children = if kind == "PointInstancer" {
+        let mut skeleton = None;
+        let mut joints = Vec::new();
+        if kind == "Skeleton" {
+            if let Some(found) = self.joints(at)? {
+                let clip = match &skel.animation {
+                    Some(animation) => self.clip(animation)?,
+                    None => None,
+                };
+                joints = joint_nodes(&found)?;
+                skeleton = Some(((at.stack, at.path.clone()), found, clip));
+            }
+        }
+
+        let mut children = if kind == "PointInstancer" {
             // Prims below an instancer are only drawn as its instances.
-            self.instances(at, &prim, binding, depth)?
+            self.instances(at, &prim, binding, &skel, depth)?
         } else {
             let mut children = Vec::new();
             for child in prim.child_names() {
-                if let Some(tpl) = self.build(&at.child(&child), binding, false, depth + 1)? {
+                if let Some(tpl) =
+                    self.build(&at.child(&child), binding, &skel, false, depth + 1)?
+                {
                     children.push(tpl);
                 }
             }
             children
         };
+        children.extend(joints);
 
         let mut tpl = Tpl {
             name,
@@ -342,6 +499,9 @@ impl Importer {
             light,
             hidden,
             children,
+            skeleton,
+            joint: None,
+            skin,
             nodes: 1,
         };
         // What is inside a prototype repeats once per instance, so nodes that
@@ -356,6 +516,44 @@ impl Importer {
         Ok(Some(Rc::new(tpl)))
     }
 
+    // ── Skeletons ────────────────────────────────────────────────────────────
+
+    /// What the relationship `name` points at, when it is a `kind`.
+    fn related(
+        &mut self,
+        prim: &Composed,
+        name: &str,
+        kind: &str,
+    ) -> Result<Option<At>, SolidError> {
+        let Some(target) = prim.targets(name).into_iter().next() else {
+            return Ok(None);
+        };
+        let (stack, path, found) = self.stage.target(&target)?;
+        Ok((found.type_name() == kind).then_some(At { stack, path }))
+    }
+
+    fn joints(&mut self, at: &At) -> Result<Option<Rc<Joints>>, SolidError> {
+        let key = (at.stack, at.path.clone());
+        if let Some(found) = self.skeletons.get(&key) {
+            return Ok(found.clone());
+        }
+        let prim = self.stage.prim(at.stack, &at.path)?;
+        let joints = Joints::read(&at.path, &prim)?.map(Rc::new);
+        self.skeletons.insert(key, joints.clone());
+        Ok(joints)
+    }
+
+    fn clip(&mut self, at: &At) -> Result<Option<Rc<Clip>>, SolidError> {
+        let key = (at.stack, at.path.clone());
+        if let Some(found) = self.clips.get(&key) {
+            return Ok(found.clone());
+        }
+        let prim = self.stage.prim(at.stack, &at.path)?;
+        let clip = Clip::read(&at.path, &prim, self.time_codes_per_second)?.map(Rc::new);
+        self.clips.insert(key, clip.clone());
+        Ok(clip)
+    }
+
     // ── Point instancer ──────────────────────────────────────────────────────
 
     fn instances(
@@ -363,6 +561,7 @@ impl Importer {
         at: &At,
         prim: &Composed,
         binding: Option<usize>,
+        skel: &SkelBinding,
         depth: usize,
     ) -> Result<Vec<Rc<Tpl>>, SolidError> {
         let path = &at.path;
@@ -428,7 +627,7 @@ impl Importer {
                     stack,
                     path: target,
                 };
-                prototypes[slot] = Some(self.prototype(at, &target, binding, depth)?);
+                prototypes[slot] = Some(self.prototype(at, &target, binding, skel, depth)?);
             }
             let Some(Some(proto)) = &prototypes[slot] else {
                 continue;
@@ -451,6 +650,9 @@ impl Importer {
                     light: proto.light,
                     hidden: proto.hidden,
                     children: proto.children.clone(),
+                    skeleton: proto.skeleton.clone(),
+                    joint: None,
+                    skin: proto.skin.clone(),
                     nodes: proto.nodes,
                 }
             } else {
@@ -462,6 +664,9 @@ impl Importer {
                     light: None,
                     hidden: false,
                     children: vec![proto.clone()],
+                    skeleton: None,
+                    joint: None,
+                    skin: None,
                     nodes: proto.nodes.saturating_add(1),
                 }
             };
@@ -481,6 +686,7 @@ impl Importer {
         instancer: &At,
         target: &At,
         binding: Option<usize>,
+        skel: &SkelBinding,
         depth: usize,
     ) -> Result<Option<Rc<Tpl>>, SolidError> {
         let key = (target.stack, target.path.clone(), binding);
@@ -497,7 +703,7 @@ impl Importer {
                 instancer.path, target.path
             )));
         }
-        let tpl = self.build(target, binding, true, depth + 1)?;
+        let tpl = self.build(target, binding, skel, true, depth + 1)?;
         self.building.remove(&visiting);
         if let Some(tpl) = &tpl {
             self.prototypes.insert(key, tpl.clone());
@@ -735,7 +941,8 @@ impl Importer {
         at: &At,
         prim: &Composed,
         binding: Option<usize>,
-    ) -> Result<Option<usize>, SolidError> {
+        skeleton: Option<&(PrimId, Rc<Joints>)>,
+    ) -> Result<(Option<usize>, bool), SolidError> {
         // The mesh's material, then one per face subset.
         let mut slots = vec![binding];
         let mut subsets = Vec::new();
@@ -769,12 +976,22 @@ impl Importer {
         // Subset materials are part of what the mesh is.
         let mut bound = slots.clone();
         bound.extend(subsets.iter().map(|(slot, _)| Some(*slot)));
-        if let Some(&found) = self.meshes.get(&(key.clone(), bound.clone())) {
+        let bones = skeleton.map(|(id, _)| id.clone());
+        if let Some(&found) = self
+            .meshes
+            .get(&(key.clone(), bound.clone(), bones.clone()))
+        {
             return Ok(found);
         }
 
         let name = at.path.rsplit('/').next().unwrap_or_default();
-        let mesh = self.build_mesh(name, &at.path, prim, &slots, &subsets)?;
+        let influences = match (skeleton, prim.value("points")) {
+            (Some((_, joints)), Some(UsdValue::Vec3fArray(points))) => {
+                Influences::read(&at.path, prim, joints, points.len())?
+            }
+            _ => None,
+        };
+        let mesh = self.build_mesh(name, &at.path, prim, &slots, &subsets, influences.as_ref())?;
         let index = mesh.map(|mesh| {
             let i = self.builder.push_mesh(mesh);
             if let Some(sided) = boolean(prim, "doubleSided") {
@@ -782,8 +999,9 @@ impl Importer {
             }
             i
         });
-        self.meshes.insert((key, bound), index);
-        Ok(index)
+        let made = (index, influences.is_some() && index.is_some());
+        self.meshes.insert((key, bound, bones), made);
+        Ok(made)
     }
 
     fn build_mesh(
@@ -793,6 +1011,7 @@ impl Importer {
         prim: &Composed,
         slots: &[Option<usize>],
         subsets: &[(usize, Rc<Composed>)],
+        influences: Option<&Influences>,
     ) -> Result<Option<Mesh>, SolidError> {
         let Some(UsdValue::Vec3fArray(points)) = prim.value("points") else {
             return Ok(None);
@@ -865,7 +1084,11 @@ impl Importer {
             UsdValue::FloatArray(a) => Some(a.as_slice()),
             _ => None,
         });
-        let left_handed = token(prim, "orientation") == Some("leftHanded");
+        // Skinned points are stored where the skeleton has them at bind time.
+        let placed = influences.map_or(Mat4::IDENTITY, |i| i.geom_bind);
+        let turned = glam::Mat3::from_mat4(placed.inverse().transpose());
+        let left_handed =
+            (token(prim, "orientation") == Some("leftHanded")) != (placed.determinant() < 0.0);
 
         let mut mesh = Mesh::new(name);
         mesh.vertices.reserve(triangles as usize * 3);
@@ -888,13 +1111,16 @@ impl Importer {
                         .ok_or_else(|| {
                             err(format!("{path}: faceVertexIndices names a missing point"))
                         })?;
-                    let mut v = Vertex::new(vec3(points[point]));
+                    let mut v = Vertex::new(placed.transform_point3(vec3(points[point])));
+                    v.skin_weights = influences.map(|i| i.of(point));
                     if let Some(normals) = &normals {
-                        v.normal = Some(
-                            normals
-                                .get(corner, point, face)
-                                .map_or(Vec3::Y, |n| vec3(*n)),
-                        );
+                        let mut normal = normals
+                            .get(corner, point, face)
+                            .map_or(Vec3::Y, |n| vec3(*n));
+                        if influences.is_some() {
+                            normal = (turned * normal).try_normalize().unwrap_or(normal);
+                        }
+                        v.normal = Some(normal);
                     }
                     if let Some(uvs) = &uvs {
                         v.uvs[0] = uvs.get(corner, point, face);
@@ -1213,7 +1439,7 @@ fn euler(axes: &str, degrees: Vec3) -> Quat {
 }
 
 /// The nearest translation, rotation and scale; shear is lost.
-fn decompose(m: Mat4) -> Transform {
+pub(crate) fn decompose(m: Mat4) -> Transform {
     let det = m.determinant();
     if det.is_finite() && det.abs() > 1e-20 {
         let (scale, rotation, translation) = m.to_scale_rotation_translation();

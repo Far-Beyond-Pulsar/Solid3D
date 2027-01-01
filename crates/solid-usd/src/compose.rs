@@ -201,6 +201,18 @@ impl Composed {
             .filter(|(v, _)| **v != UsdValue::Blocked)
     }
 
+    /// The time samples of the strongest site that says something about the
+    /// attribute: none when that site only gives it a default.
+    pub fn samples(&self, name: &str) -> &[(f64, UsdValue)] {
+        self.sites
+            .iter()
+            .find_map(|s| {
+                let a = s.prim().attr(name)?;
+                (a.value.is_some() || !a.samples.is_empty()).then_some(a.samples.as_slice())
+            })
+            .unwrap_or_default()
+    }
+
     /// The strongest targets of a relationship.
     pub fn targets(&self, name: &str) -> Vec<Target> {
         let Some((site, rel)) = self

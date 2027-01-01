@@ -33,6 +33,8 @@ pub enum UsdValue {
     Vec3fArray(Vec<[f64; 3]>),
     /// `texCoord2f[]`
     Vec2fArray(Vec<[f64; 2]>),
+    /// `matrix4d[]`
+    Matrix4dArray(Vec<[[f64; 4]; 4]>),
     /// `token[]`
     TokenArray(Vec<String>),
     /// `string[]`
@@ -56,6 +58,15 @@ pub struct Attribute {
     pub value: Option<UsdValue>,
     /// Whether the attribute is declared `uniform`.
     pub uniform: bool,
+    /// The time samples, `(time code, value)` in time order. Kept for the
+    /// attributes of a `SkelAnimation` only ([`is_sampled`]); any other
+    /// attribute holds its first sample in `value`.
+    pub samples: Vec<(f64, UsdValue)>,
+}
+
+/// Whether every time sample of an attribute of this name is kept.
+pub fn is_sampled(name: &str) -> bool {
+    matches!(name, "translations" | "rotations" | "scales")
 }
 
 impl Attribute {
@@ -65,6 +76,7 @@ impl Attribute {
             type_name: type_name.into(),
             value: Some(value),
             uniform: false,
+            samples: Vec::new(),
         }
     }
 
@@ -225,6 +237,8 @@ pub struct StageMeta {
     pub up_axis: Option<String>,
     /// `metersPerUnit` — scene-unit scale.
     pub meters_per_unit: Option<f64>,
+    /// `timeCodesPerSecond`, else `framesPerSecond`.
+    pub time_codes_per_second: Option<f64>,
     /// `defaultPrim` — path of the default prim.
     pub default_prim: Option<String>,
     /// `doc` — human-readable documentation string.

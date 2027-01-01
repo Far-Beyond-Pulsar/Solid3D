@@ -70,6 +70,7 @@ const TY_PATH_VECTOR: u8 = 40;
 const TY_TOKEN_VECTOR: u8 = 41;
 const TY_TIME_SAMPLES: u8 = 46;
 const TY_PAYLOAD: u8 = 47;
+const TY_DOUBLE_VECTOR: u8 = 48;
 const TY_STRING_VECTOR: u8 = 50;
 const TY_VALUE_BLOCK: u8 = 51;
 const TY_PAYLOAD_LIST_OP: u8 = 55;
@@ -684,6 +685,7 @@ impl<'a> Crate<'a> {
         }
         let count = count as usize;
         let element = match ty {
+            TY_MATRIX4D => 128,
             TY_BOOL | TY_UCHAR => 1,
             TY_INT | TY_UINT => 8,
             TY_INT64 | TY_UINT64 => 8,
@@ -704,6 +706,17 @@ impl<'a> Crate<'a> {
             }
         };
         let value = match ty {
+            TY_MATRIX4D => {
+                fits(&cur, 128)?;
+                let matrices = (0..count).map(|_| {
+                    let mut m = [[0.0; 4]; 4];
+                    for v in m.iter_mut().flatten() {
+                        *v = read_float(&mut cur, 8)?;
+                    }
+                    Ok(m)
+                });
+                UsdValue::Matrix4dArray(matrices.collect::<Result<_, SolidError>>()?)
+            }
             TY_BOOL | TY_UCHAR => {
                 fits(&cur, 1)?;
                 UsdValue::IntArray(cur.bytes(count)?.iter().map(|&b| i64::from(b)).collect())
@@ -804,6 +817,54 @@ impl<'a> Crate<'a> {
         }
     }
 
+    /// The time codes of a `timeSamples` value: a double vector or array.
+    fn sample_times(&mut self, rep: u64) -> Result<Vec<f64>, SolidError> {
+        if (rep >> VR_TYPE_SHIFT) & 0xFF == u64::from(TY_DOUBLE_VECTOR) {
+            let mut cur = Cur::new(self.data, (rep & VR_PAYLOAD_MASK) as usize);
+            let count = cur.count(8)?;
+            self.charge(count as u64 * 8)?;
+            return (0..count).map(|_| read_float(&mut cur, 8)).collect();
+        }
+        match self.decode(rep)? {
+            Decoded::Value(UsdValue::FloatArray(times)) => Ok(times),
+            _ => Err(err("time samples without times")),
+        }
+    }
+
+    /// Every sample of a `timeSamples` value.
+    fn all_samples(&mut self, rep: u64) -> Result<Vec<(f64, UsdValue)>, SolidError> {
+        if (rep >> VR_TYPE_SHIFT) & 0xFF != u64::from(TY_TIME_SAMPLES) {
+            return Ok(Vec::new());
+        }
+        let start = (rep & VR_PAYLOAD_MASK) as usize;
+        let relative = |at: usize| -> Result<usize, SolidError> {
+            let offset = Cur::new(self.data, at).i64()?;
+            (at as i64)
+                .checked_add(offset)
+                .and_then(|p| usize::try_from(p).ok())
+                .ok_or_else(|| err("bad time sample offset"))
+        };
+        let times_at = relative(start)?;
+        let values_at = relative(times_at.saturating_add(8))?;
+        let times_rep = Cur::new(self.data, times_at).u64()?;
+        let mut cur = Cur::new(self.data, values_at);
+        let count = cur.count(8)?;
+        let times = self.sample_times(times_rep)?;
+        if times.len() != count {
+            return Err(err("time samples and times differ in number"));
+        }
+        let mut samples = Vec::with_capacity(count);
+        for time in times {
+            let rep = cur.u64()?;
+            // A sample cannot itself be time-sampled.
+            if let Decoded::Value(value) = self.decode(rep)? {
+                samples.push((time, value));
+            }
+        }
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(samples)
+    }
+
     /// The first sample of a `timeSamples` value.
     fn first_sample(&mut self, rep: u64) -> Result<Option<UsdValue>, SolidError> {
         if (rep >> VR_TYPE_SHIFT) & 0xFF != u64::from(TY_TIME_SAMPLES) {
@@ -868,11 +929,6 @@ fn skip_dictionary(cur: &mut Cur) -> Result<(), SolidError> {
 }
 
 // ── Document ──────────────────────────────────────────────────────────────────
-
-/// Attributes that are never read; decoding them would only cost memory.
-fn is_unused(name: &str) -> bool {
-    name.starts_with("skel:") || name.starts_with("primvars:skel:")
-}
 
 /// A prim and the order its children are listed in.
 struct Built {
@@ -1001,6 +1057,13 @@ fn build_doc(
                         ("metersPerUnit", Decoded::Value(UsdValue::Float(v))) => {
                             doc.meta.meters_per_unit = Some(v)
                         }
+                        ("timeCodesPerSecond", Decoded::Value(UsdValue::Float(v))) => {
+                            doc.meta.time_codes_per_second = Some(v)
+                        }
+                        ("framesPerSecond", Decoded::Value(UsdValue::Float(v))) => {
+                            doc.meta.time_codes_per_second =
+                                doc.meta.time_codes_per_second.or(Some(v))
+                        }
                         ("subLayers", Decoded::Tokens(v)) => doc.meta.sub_layers = v,
                         ("primChildren", Decoded::Tokens(v)) => root_order = v,
                         _ => {}
@@ -1089,14 +1152,12 @@ fn build_doc(
                 let Some((prim, name)) = path.rsplit_once('.') else {
                     continue;
                 };
-                if is_unused(name) {
-                    continue;
-                }
                 let mut attr = Attribute {
                     name: name.to_string(),
                     type_name: String::new(),
                     value: None,
                     uniform: false,
+                    samples: Vec::new(),
                 };
                 let mut samples = None;
                 let mut connections = Vec::new();
@@ -1122,6 +1183,14 @@ fn build_doc(
                             }
                         }
                         "timeSamples" => samples = Some(rep),
+                        "elementSize" => {
+                            if let Decoded::Value(v) = file.decode(rep)? {
+                                attributes.push((
+                                    prim.to_string(),
+                                    Attribute::new(format!("{name}:elementSize"), "int", v),
+                                ));
+                            }
+                        }
                         "connectionPaths" => {
                             if let Decoded::Paths(list) = file.decode(rep)? {
                                 connections = list_items(list);
@@ -1129,6 +1198,9 @@ fn build_doc(
                         }
                         _ => {}
                     }
+                }
+                if let Some(rep) = samples.filter(|_| crate::document::is_sampled(name)) {
+                    attr.samples = file.all_samples(rep)?;
                 }
                 if attr.value.is_none() {
                     if let Some(rep) = samples {

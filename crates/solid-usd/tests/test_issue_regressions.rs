@@ -2,8 +2,8 @@
 //!   #27  USDZ textures are never extracted — materials get URI sources that
 //!        point inside the zip and cannot be resolved.
 
-use solid_rs::scene::ImageSource;
 use solid_rs::prelude::*;
+use solid_rs::scene::ImageSource;
 use solid_usd::UsdLoader;
 use std::io::Cursor;
 
@@ -55,7 +55,9 @@ fn load_usdz(bytes: Vec<u8>) -> Scene {
         .expect("USDZ must load")
 }
 
-const PNG_BYTES: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03];
+const PNG_BYTES: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03,
+];
 
 #[test]
 fn usdz_texture_is_extracted_as_embedded_bytes() {
@@ -101,10 +103,7 @@ fn usdz_without_assets_falls_back_to_uri() {
 fn usdz_embedded_asset_path_normalization() {
     // USD references `./Textures/albedo.png`; the zip entry is
     // `Textures/albedo.png`. Normalization must match them.
-    let usda = TEXTURED_USDA.replace(
-        "@Textures/albedo.png@",
-        "@/Textures/albedo.png@",
-    );
+    let usda = TEXTURED_USDA.replace("@Textures/albedo.png@", "@/Textures/albedo.png@");
     let bytes = make_usdz(&usda, &[("Textures/albedo.png", PNG_BYTES)]);
     let scene = load_usdz(bytes);
     match &scene.images[0].source {
