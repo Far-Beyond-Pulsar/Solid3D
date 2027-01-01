@@ -288,10 +288,10 @@ pub(crate) fn parse_mtl(src: &str) -> MtlData {
                 }
             }
             "map_kd" => {
-                cur.as_mut().unwrap().map_kd = Some(tex_path(rest));
+                cur.as_mut().unwrap().map_kd = Some(strip_options(rest).to_owned());
             }
             "map_ks" => {
-                cur.as_mut().unwrap().map_ks = Some(tex_path(rest));
+                cur.as_mut().unwrap().map_ks = Some(strip_options(rest).to_owned());
             }
             "map_bump" | "bump" => {
                 // Skip `-bm` and other option flags
@@ -307,7 +307,7 @@ pub(crate) fn parse_mtl(src: &str) -> MtlData {
                 }
             }
             "map_ns" | "map_pr" => {
-                cur.as_mut().unwrap().map_roughness = Some(tex_path(rest));
+                cur.as_mut().unwrap().map_roughness = Some(strip_options(rest).to_owned());
             }
             "pr" => {
                 if let Ok(v) = rest.parse::<f32>() {
@@ -320,10 +320,10 @@ pub(crate) fn parse_mtl(src: &str) -> MtlData {
                 }
             }
             "map_pm" => {
-                cur.as_mut().unwrap().map_pm = Some(tex_path(rest));
+                cur.as_mut().unwrap().map_pm = Some(strip_options(rest).to_owned());
             }
             "map_ke" => {
-                cur.as_mut().unwrap().map_ke = Some(tex_path(rest));
+                cur.as_mut().unwrap().map_ke = Some(strip_options(rest).to_owned());
             }
             _ => {}
         }
@@ -436,36 +436,53 @@ fn parse_face(rest: &str, data: &ObjData, smoothing_group: u32) -> Result<ObjFac
     })
 }
 
-/// Strip leading option flags (`-bm 1.0`, `-s 1 1`, etc.) from a texture path.
+/// The file a texture statement names: what follows its options. A file's name
+/// can hold spaces, so it is the rest of the line as written.
 fn strip_options(s: &str) -> &str {
-    let mut tokens = s.split_whitespace().peekable();
-    loop {
-        match tokens.peek() {
-            Some(&t) if t.starts_with('-') => {
-                tokens.next(); // consume the flag
-                tokens.next(); // consume the value
+    let mut rest = s.trim();
+    while rest.starts_with('-') {
+        let (flag, after) = split_word(rest);
+        // `-o`, `-s` and `-t` take one to three numbers; `-mm` takes two.
+        let (least, most) = match flag {
+            "-o" | "-s" | "-t" => (1, 3),
+            "-mm" => (2, 2),
+            _ => (1, 1),
+        };
+        rest = after;
+        for taken in 0..most {
+            let (value, after) = split_word(rest);
+            // The last word is the file, whatever it looks like.
+            if after.is_empty() || (taken >= least && value.parse::<f64>().is_err()) {
+                break;
             }
-            _ => break,
+            rest = after;
         }
     }
-    // Return the remainder of the original string starting at the last token position
-    // Simple approach: just find the last whitespace-delimited token that doesn't start with '-'
-    for token in s.split_whitespace().rev() {
-        if !token.starts_with('-') {
-            // Check it's not a numeric flag value
-            if token.parse::<f64>().is_err() {
-                return token;
-            }
-        }
-    }
-    s
+    rest
 }
 
-fn tex_path(s: &str) -> String {
-    // The path is the last non-option token on the line
-    s.split_whitespace()
-        .filter(|t| !t.starts_with('-'))
-        .last()
-        .unwrap_or(s)
-        .to_owned()
+/// The first word of `s` and what follows it.
+fn split_word(s: &str) -> (&str, &str) {
+    match s.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (s, ""),
+    }
+}
+
+#[cfg(test)]
+mod texture_path_tests {
+    use super::strip_options;
+
+    #[test]
+    fn a_file_name_keeps_its_spaces_after_the_options() {
+        for (line, file) in [
+            ("check er.png", "check er.png"),
+            ("-bm 0.5 normal map.png", "normal map.png"),
+            ("-s 2 2 1 -o 0.5 brick wall.png", "brick wall.png"),
+            ("-mm 0 1 -clamp on 2.png", "2.png"),
+            ("-s 2 7", "7"),
+        ] {
+            assert_eq!(strip_options(line), file, "{line}");
+        }
+    }
 }
