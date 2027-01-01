@@ -272,6 +272,10 @@ impl Importer {
         for arc in prim.unsupported() {
             self.warnings.insert(format!("{arc} are not composed"));
         }
+        if matches!(kind.as_str(), "Skeleton" | "SkelAnimation") {
+            self.warnings
+                .insert("skeletons and their animations are not read".into());
+        }
 
         // Counted before the subtree, so a stage that multiplies itself
         // through references stops early.

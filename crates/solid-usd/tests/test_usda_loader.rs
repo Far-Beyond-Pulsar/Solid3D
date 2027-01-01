@@ -220,7 +220,11 @@ def Mesh "Tri" {{
         let scene = UsdLoader
             .load(&mut Cursor::new(usda.as_bytes()), &LoadOptions::default())
             .expect("USDA must load");
-        scene.meshes[0].vertices.iter().map(|v| v.colors[0]).collect::<Vec<_>>()
+        scene.meshes[0]
+            .vertices
+            .iter()
+            .map(|v| v.colors[0])
+            .collect::<Vec<_>>()
     };
     let a_vertex = load(
         "color3f[] primvars:displayColor = [(1, 0, 0), (0, 0.5, 0), (0, 0, 1)] (interpolation = \"vertex\")
@@ -231,4 +235,19 @@ def Mesh "Tri" {{
     let whole = load("color3f[] primvars:displayColor = [(0.25, 0.5, 1)]");
     assert_eq!(whole, [Some(glam::Vec4::new(0.25, 0.5, 1.0, 1.0)); 3]);
     assert_eq!(load(""), [None; 3]);
+}
+
+#[test]
+fn a_skeleton_that_is_not_read_is_reported() {
+    let source = "#usda 1.0\ndef SkelRoot \"Rig\" {\n    def Skeleton \"Bones\" {\n    }\n}\n";
+    let scene = UsdLoader
+        .load(
+            &mut std::io::Cursor::new(source.as_bytes()),
+            &Default::default(),
+        )
+        .unwrap();
+    let solid_rs::value::Value::String(warnings) = &scene.metadata.extra["usd.warnings"] else {
+        panic!("no warnings");
+    };
+    assert!(warnings.contains("skeletons"), "{warnings}");
 }
