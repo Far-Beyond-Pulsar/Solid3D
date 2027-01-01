@@ -181,6 +181,10 @@ impl Parser {
             "defaultPrim" => meta.default_prim = raw_string(&value),
             "doc" => meta.doc = raw_string(&value),
             "metersPerUnit" => meta.meters_per_unit = raw_number(&value),
+            "timeCodesPerSecond" => meta.time_codes_per_second = raw_number(&value),
+            "framesPerSecond" => {
+                meta.time_codes_per_second = meta.time_codes_per_second.or(raw_number(&value))
+            }
             "subLayers" => {
                 meta.sub_layers = raw_items(value)
                     .into_iter()
@@ -302,9 +306,14 @@ impl Parser {
         }
         let mut value = None;
         let mut interpolation = None;
+        let mut element_size = None;
+        let mut samples = Vec::new();
         if self.eat(&Token::Equals) {
             match suffix.as_str() {
-                "timeSamples" => value = self.parse_time_samples(&type_name)?,
+                "timeSamples" => {
+                    let keep = crate::document::is_sampled(&name);
+                    value = self.parse_time_samples(&type_name, keep.then_some(&mut samples))?;
+                }
                 "connect" => {
                     // Kept as `name.connect`, a relationship to the source.
                     let targets = raw_items(self.parse_raw()?)
@@ -328,6 +337,8 @@ impl Parser {
             self.parse_metadata(|_, key, v| {
                 if key == "interpolation" {
                     interpolation = raw_string(&v);
+                } else if key == "elementSize" {
+                    element_size = raw_number(&v);
                 }
             })?;
         }
@@ -339,8 +350,19 @@ impl Parser {
             ));
         }
 
+        if let Some(size) = element_size {
+            prim.attributes.push(Attribute::new(
+                format!("{name}:elementSize"),
+                "int",
+                UsdValue::Int(size as i64),
+            ));
+        }
+
         // `x.timeSamples` fills in `x`; a default wins over it.
         if let Some(existing) = prim.attributes.iter_mut().find(|a| a.name == name) {
+            if !samples.is_empty() {
+                existing.samples = samples;
+            }
             if (suffix.is_empty() && value.is_some()) || existing.value.is_none() {
                 existing.value = value;
             }
@@ -351,6 +373,7 @@ impl Parser {
             type_name,
             value,
             uniform,
+            samples,
         });
         Ok(())
     }
@@ -378,17 +401,39 @@ impl Parser {
     }
 
     /// `{ time: value, ... }`: the first sample.
-    fn parse_time_samples(&mut self, type_name: &str) -> Result<Option<UsdValue>, SolidError> {
+    /// The first sample, and with `all` every sample in time order.
+    fn parse_time_samples(
+        &mut self,
+        type_name: &str,
+        mut all: Option<&mut Vec<(f64, UsdValue)>>,
+    ) -> Result<Option<UsdValue>, SolidError> {
         self.expect(&Token::LBrace)?;
         let mut first = None;
         loop {
             match self.advance() {
-                Some(Token::RBrace) => return Ok(first),
+                Some(Token::RBrace) => {
+                    if let Some(all) = all {
+                        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    return Ok(first);
+                }
                 Some(Token::Comma) => {}
-                Some(Token::Int(_) | Token::Float(_)) => {
+                Some(time @ (Token::Int(_) | Token::Float(_))) => {
+                    let time = match time {
+                        Token::Int(i) => i as f64,
+                        Token::Float(f) => f,
+                        _ => unreachable!(),
+                    };
                     self.expect(&Token::Colon)?;
                     let raw = self.parse_raw()?;
-                    if first.is_none() {
+                    if let Some(all) = all.as_deref_mut() {
+                        if let Some(value) = typed_value(type_name, raw) {
+                            if first.is_none() {
+                                first = Some(value.clone());
+                            }
+                            all.push((time, value));
+                        }
+                    } else if first.is_none() {
                         first = typed_value(type_name, raw);
                     }
                 }
@@ -572,6 +617,15 @@ fn typed_array(type_name: &str, items: Vec<Raw>) -> Option<UsdValue> {
         "int" | "int64" | "uint" | "uint64" | "uchar" | "bool"
     );
     let is_float = matches!(element, "float" | "double" | "half" | "timecode");
+    if element == "matrix4d" {
+        let matrices = items
+            .into_iter()
+            .map(|item| match typed_value("matrix4d", item)? {
+                UsdValue::Matrix4d(m) => Some(m),
+                _ => None,
+            });
+        return matrices.collect::<Option<_>>().map(UsdValue::Matrix4dArray);
+    }
     Some(match items.first() {
         None if is_int => UsdValue::IntArray(Vec::new()),
         None if is_float => UsdValue::FloatArray(Vec::new()),

@@ -27,6 +27,10 @@
 //! | **Scene graph** | | |
 //! | Xform hierarchy | ✅ | ✅ |
 //! | TRS transforms (`xformOp:translate/rotateXYZ/scale`) | ✅ | ✅ |
+//! | **Skinning (UsdSkel)** | | |
+//! | `Skeleton`, joint weights (four strongest per point), `geomBindTransform` | ✅ | ❌ |
+//! | `SkelAnimation` translations, rotations and scales | ✅ | ❌ |
+//! | Blend shapes, dual quaternion skinning | ❌ | ❌ |
 //! | **Materials** | | |
 //! | UsdPreviewSurface (diffuse, metallic, roughness, emissive) | ✅ | ✅ |
 //! | Diffuse texture (`UsdUVTexture`) | ✅ | ✅ |
@@ -73,6 +77,7 @@ pub(crate) mod lexer;
 pub mod loader;
 pub(crate) mod parser;
 pub mod saver;
+pub(crate) mod skel;
 pub(crate) mod usdc;
 pub(crate) mod usdz;
 

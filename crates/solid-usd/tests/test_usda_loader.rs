@@ -236,18 +236,3 @@ def Mesh "Tri" {{
     assert_eq!(whole, [Some(glam::Vec4::new(0.25, 0.5, 1.0, 1.0)); 3]);
     assert_eq!(load(""), [None; 3]);
 }
-
-#[test]
-fn a_skeleton_that_is_not_read_is_reported() {
-    let source = "#usda 1.0\ndef SkelRoot \"Rig\" {\n    def Skeleton \"Bones\" {\n    }\n}\n";
-    let scene = UsdLoader
-        .load(
-            &mut std::io::Cursor::new(source.as_bytes()),
-            &Default::default(),
-        )
-        .unwrap();
-    let solid_rs::value::Value::String(warnings) = &scene.metadata.extra["usd.warnings"] else {
-        panic!("no warnings");
-    };
-    assert!(warnings.contains("skeletons"), "{warnings}");
-}

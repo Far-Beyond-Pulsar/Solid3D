@@ -21,6 +21,7 @@ pub fn scene_to_doc(scene: &Scene) -> Result<UsdDoc, SolidError> {
 
     // Stage metadata
     doc.meta = StageMeta {
+        time_codes_per_second: None,
         up_axis: Some("Y".into()),
         meters_per_unit: Some(1.0),
         default_prim: if scene.name.is_empty() {

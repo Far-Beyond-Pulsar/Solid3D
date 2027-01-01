@@ -142,6 +142,13 @@ fn format_value(v: &UsdValue) -> String {
             format_float(*c),
             format_float(*d)
         ),
+        UsdValue::Matrix4dArray(m) => {
+            let items: Vec<String> = m
+                .iter()
+                .map(|m| format_value(&UsdValue::Matrix4d(*m)))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
         UsdValue::Matrix4d(m) => {
             let rows: Vec<String> = m
                 .iter()
