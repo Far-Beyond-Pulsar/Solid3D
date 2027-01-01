@@ -126,13 +126,16 @@ impl At {
     }
 }
 
+/// A mesh's opinions, its materials and the skeleton it is bound to.
+type MeshKey = (Key, Vec<Option<usize>>, Option<PrimId>);
+
 struct Importer {
     stage: Stage,
     builder: SceneBuilder,
     materials: HashMap<Key, usize>,
     images: HashMap<String, usize>,
     /// With whether the mesh is skinned.
-    meshes: HashMap<(Key, Vec<Option<usize>>, Option<PrimId>), (Option<usize>, bool)>,
+    meshes: HashMap<MeshKey, (Option<usize>, bool)>,
     skeletons: HashMap<PrimId, Option<Rc<Joints>>>,
     clips: HashMap<PrimId, Option<Rc<Clip>>>,
     time_codes_per_second: f64,
