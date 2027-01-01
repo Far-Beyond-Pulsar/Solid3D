@@ -29,6 +29,11 @@ pub mod keys {
     pub const FLIP_UV_V: &str = "flip_uv_v";
     pub const MAX_TEXTURE_SIZE: &str = "max_texture_size";
 
+    /// The source file's folder, as text. Not a configurator field: loading
+    /// from a path sets it for a loader that
+    /// [needs it](crate::traits::Loader::needs_base_dir).
+    pub const BASE_DIR: &str = "base_dir";
+
     /// **Global** — number of worker threads (0 = auto).
     ///
     /// Global keys are merged into every loader's schema by the
@@ -359,8 +364,8 @@ impl OptionValues {
     }
 
     /// Map the common keys onto a [`LoadOptions`]. Format-specific keys are left
-    /// for the loader (or host) to interpret. `base_dir` is not exposed as a
-    /// configurator field and is left at its default here.
+    /// for the loader (or host) to interpret. `base_dir` is not a configurator
+    /// field; it is taken from [`keys::BASE_DIR`] when that is set.
     ///
     /// The global [`keys::THREADS`] / [`keys::PARALLEL`] keys are folded into
     /// [`LoadOptions::num_threads`](crate::traits::LoadOptions::num_threads):
@@ -376,6 +381,7 @@ impl OptionValues {
         let mts = self.i64_or(keys::MAX_TEXTURE_SIZE, 0);
         o.max_texture_size = if mts > 0 { Some(mts as u32) } else { None };
         o.num_threads = self.num_threads();
+        o.base_dir = self.get(keys::BASE_DIR).and_then(OptionValue::as_str).map(Into::into);
         o
     }
 
@@ -428,6 +434,14 @@ mod tests {
         let mut v0 = OptionValues::new();
         v0.set(keys::MAX_TEXTURE_SIZE, OptionValue::Int(0));
         assert_eq!(v0.to_load_options().max_texture_size, None);
+    }
+
+    #[test]
+    fn to_load_options_takes_the_base_dir() {
+        let mut v = OptionValues::new();
+        assert_eq!(v.to_load_options().base_dir, None);
+        v.set(keys::BASE_DIR, OptionValue::Text("/work/Content".into()));
+        assert_eq!(v.to_load_options().base_dir, Some("/work/Content".into()));
     }
 
     #[test]

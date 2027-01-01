@@ -278,6 +278,14 @@ impl Registry {
 
         let file = std::fs::File::open(path).map_err(SolidError::Io)?;
         let mut reader = std::io::BufReader::new(file);
+        let key = crate::configurator::keys::BASE_DIR;
+        if values.get(key).is_none() && loader.needs_base_dir() {
+            if let Some(dir) = path.parent().and_then(Path::to_str) {
+                let mut values = values.clone();
+                values.set(key, crate::configurator::OptionValue::Text(dir.into()));
+                return loader.load_configured(&mut reader, &values);
+            }
+        }
         loader.load_configured(&mut reader, values)
     }
 
