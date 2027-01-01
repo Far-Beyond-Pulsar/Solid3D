@@ -26,6 +26,7 @@ fn convert_config(options: &LoadOptions) -> UnrealConvertConfig {
         flatten_hierarchy: true,
         generate_normals: options.generate_normals,
         triangulate: options.triangulate,
+        source_dir: options.base_dir.clone(),
     }
 }
 
@@ -78,6 +79,10 @@ impl Loader for UnrealLoader {
         options: &LoadOptions,
     ) -> solid_rs::error::Result<Scene> {
         load_with_config(reader, &convert_config(options))
+    }
+
+    fn needs_base_dir(&self) -> bool {
+        true
     }
 
     fn format_info(&self) -> &FormatInfo {

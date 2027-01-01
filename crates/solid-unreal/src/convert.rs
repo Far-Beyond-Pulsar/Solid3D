@@ -1,3 +1,4 @@
+use std::path::{Component, Path, PathBuf};
 use std::io::{Read, SeekFrom};
 
 use glam::Vec3;
@@ -14,6 +15,10 @@ pub struct UnrealConvertConfig {
     pub flatten_hierarchy: bool,
     pub generate_normals: bool,
     pub triangulate: bool,
+    /// The folder of the source file. A mesh another package holds is read
+    /// from the `Content` folder this one is in; `None`: such meshes are left
+    /// out.
+    pub source_dir: Option<PathBuf>,
 }
 
 impl Default for UnrealConvertConfig {
@@ -25,6 +30,7 @@ impl Default for UnrealConvertConfig {
             flatten_hierarchy: true,
             generate_normals: true,
             triangulate: true,
+            source_dir: None,
         }
     }
 }
@@ -115,6 +121,26 @@ fn half_to_f32(h: u16) -> f32 {
     }
 }
 
+/// The nearest folder at or above `dir` named `Content`: where an Unreal
+/// project's `/Game/` packages are.
+fn content_folder(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|folder| folder.file_name().is_some_and(|name| name == "Content"))
+        .map(Path::to_path_buf)
+}
+
+/// The file of the package `/Game/...` below `content`. `None` for a package of
+/// the engine or a plugin, and for a name that would leave the folder.
+fn package_file(content: &Path, package: &str) -> Option<PathBuf> {
+    let below = Path::new(package.strip_prefix("/Game/")?);
+    let plain = below
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    let mut file = content.join(below).into_os_string();
+    file.push(".uasset");
+    plain.then(|| file.into())
+}
+
 pub fn package_to_scene_from_uasset(
     reader: &mut (dyn solid_rs::traits::ReadSeek),
     _config: &UnrealConvertConfig,
@@ -173,52 +199,51 @@ pub fn package_to_scene_from_uasset(
     }
 
     // Load external mesh .uasset files and BodySetup collision data
-    let base_path = std::path::Path::new(r"C:\Users\redst\Documents\GitHub\ue4-sample-project\Content");
+    let content = _config.source_dir.as_deref().and_then(content_folder);
     for imp_idx in 0..header.imports.len() {
         let imp = &header.imports[imp_idx];
         let icn = header.resolve_name(&imp.class_name).unwrap_or_default();
         if icn != "StaticMesh" { continue; }
         let mesh_name = header.resolve_name(&imp.object_name).unwrap_or_default();
         if mesh_name.is_empty() { continue; }
-
-        let candidates = [
-            base_path.join("Geometry").join("Meshes").join(format!("{}.uasset", mesh_name)),
-            base_path.join("FirstPerson").join("Meshes").join(format!("{}.uasset", mesh_name)),
-            base_path.join("FirstPerson").join("FPWeapon").join("Mesh").join(format!("{}.uasset", mesh_name)),
-        ];
-
-        for mesh_path in &candidates {
-            if !mesh_path.exists() { continue; }
-            if let Ok(mut f) = std::fs::File::open(mesh_path) {
-                let mut mb = Vec::new();
-                f.read_to_end(&mut mb).ok();
-                let mc = std::io::Cursor::new(mb.as_slice());
-                if let Ok(mut mh) = uasset::AssetHeader::new(mc) {
-                    // Load cooked StaticMesh only (read_static_mesh handles bCooked check)
-                    for mei in 0..mh.exports.len() {
-                        let is_sm = matches!(mh.exports[mei].class(),
-                            uasset::ObjectReference::Import { import_index }
-                                if mh.imports.get(import_index)
-                                    .and_then(|i2| mh.resolve_name(&i2.object_name).ok())
-                                    .map_or(false, |c| c == "StaticMesh")
-                        );
-                        if is_sm {
-                            if let Ok(sm) = read_static_mesh(&mut mh, mei) {
-                                if let Some(lod) = sm.lods.first() {
-                                    if !lod.vertices.is_empty() {
-                                        let verts: Vec<Vec3> = lod.vertices.iter().map(|v| v.position).collect();
-                                        let mesh = build_mesh_from_verts(&verts, &*mesh_name);
-                                        let mesh_idx = builder.push_mesh(mesh);
-                                        let node = builder.add_child_node(root, &*mesh_name);
-                                        builder.attach_mesh(node, mesh_idx);
-                                    }
+        // The import's outer is the package that holds the mesh.
+        let uasset::ObjectReference::Import { import_index } = imp.outer() else { continue; };
+        let Some(outer) = header.imports.get(import_index) else { continue; };
+        let package = header.resolve_name(&outer.object_name).unwrap_or_default();
+        let Some(mesh_path) = content
+            .as_deref()
+            .and_then(|content| package_file(content, &package))
+        else {
+            continue;
+        };
+        if let Ok(mut f) = std::fs::File::open(mesh_path) {
+            let mut mb = Vec::new();
+            f.read_to_end(&mut mb).ok();
+            let mc = std::io::Cursor::new(mb.as_slice());
+            if let Ok(mut mh) = uasset::AssetHeader::new(mc) {
+                // Load cooked StaticMesh only (read_static_mesh handles bCooked check)
+                for mei in 0..mh.exports.len() {
+                    let is_sm = matches!(mh.exports[mei].class(),
+                        uasset::ObjectReference::Import { import_index }
+                            if mh.imports.get(import_index)
+                                .and_then(|i2| mh.resolve_name(&i2.object_name).ok())
+                                .map_or(false, |c| c == "StaticMesh")
+                    );
+                    if is_sm {
+                        if let Ok(sm) = read_static_mesh(&mut mh, mei) {
+                            if let Some(lod) = sm.lods.first() {
+                                if !lod.vertices.is_empty() {
+                                    let verts: Vec<Vec3> = lod.vertices.iter().map(|v| v.position).collect();
+                                    let mesh = build_mesh_from_verts(&verts, &*mesh_name);
+                                    let mesh_idx = builder.push_mesh(mesh);
+                                    let node = builder.add_child_node(root, &*mesh_name);
+                                    builder.attach_mesh(node, mesh_idx);
                                 }
                             }
                         }
                     }
                 }
             }
-            break;
         }
     }
 
@@ -302,4 +327,22 @@ fn merge_all_meshes(mut scene: solid_rs::scene::Scene) -> solid_rs::scene::Scene
     scene.meshes = vec![merged];
     for node in &mut scene.nodes { if node.mesh.is_some() { node.mesh = Some(0); } }
     scene
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    #[test]
+    fn a_game_package_is_read_from_the_sources_content_folder() {
+        let content = content_folder(Path::new("/work/shooter/Content/Maps/Deep")).unwrap();
+        assert_eq!(content, Path::new("/work/shooter/Content"));
+        assert_eq!(
+            package_file(&content, "/Game/Geometry/Meshes/Cube"),
+            Some(content.join("Geometry/Meshes/Cube.uasset"))
+        );
+        assert_eq!(package_file(&content, "/Engine/BasicShapes/Cube"), None);
+        assert_eq!(package_file(&content, "/Game/../../secrets"), None);
+        assert_eq!(content_folder(Path::new("/work/loose")), None);
+    }
 }
